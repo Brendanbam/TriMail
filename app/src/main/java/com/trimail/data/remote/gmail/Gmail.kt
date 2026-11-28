@@ -27,6 +27,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -53,7 +54,23 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import javax.mail.Session
 
-class GmailHttpException(val code: Int, body: String) : Exception("Gmail API $code: ${body.take(300)}")
+class GmailHttpException(val code: Int, val body: String) : Exception(friendly(code, body)) {
+    /** Google's "slow down" answers: 429, or 403 with a rate/quota reason. */
+    val isRateLimit: Boolean
+        get() = code == 429 || (code == 403 && Regex("rateLimitExceeded|userRateLimitExceeded|Quota exceeded|RESOURCE_EXHAUSTED").containsMatchIn(body))
+
+    private companion object {
+        fun friendly(code: Int, body: String): String {
+            val msg = Regex("\"message\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+            return when {
+                code == 429 || (code == 403 && msg?.contains("Quota", true) == true) ->
+                    "Gmail is rate-limiting TriMail; it will catch up on the next sync"
+                code == 401 -> "Gmail sign-in expired"
+                else -> "Gmail error $code${msg?.let { ": " + it.take(120) } ?: ""}"
+            }
+        }
+    }
+}
 
 /** OAuth 2.0 via Google Identity Services AuthorizationClient — tokens are per Google account on device. */
 @Singleton
@@ -101,27 +118,40 @@ class GmailAuth @Inject constructor(@ApplicationContext private val context: Con
 class GmailApi @Inject constructor(private val http: OkHttpClient, private val json: Json) {
     private val base = "https://gmail.googleapis.com/gmail/v1/users/me"
 
-    suspend fun get(token: String, path: String, params: List<Pair<String, String>> = emptyList()): JsonObject =
-        withContext(Dispatchers.IO) {
-            val url = (base + path).toHttpUrl().newBuilder().apply {
-                params.forEach { (k, v) -> addQueryParameter(k, v) }
-            }.build()
-            execute(Request.Builder().url(url).header("Authorization", "Bearer $token").build())
-        }
+    suspend fun get(token: String, path: String, params: List<Pair<String, String>> = emptyList()): JsonObject {
+        val url = (base + path).toHttpUrl().newBuilder().apply {
+            params.forEach { (k, v) -> addQueryParameter(k, v) }
+        }.build()
+        return execute(Request.Builder().url(url).header("Authorization", "Bearer $token").build())
+    }
 
-    suspend fun post(token: String, path: String, body: JsonObject = JsonObject(emptyMap())): JsonObject =
-        withContext(Dispatchers.IO) {
-            val req = Request.Builder().url(base + path)
-                .header("Authorization", "Bearer $token")
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            execute(req)
-        }
+    suspend fun post(token: String, path: String, body: JsonObject = JsonObject(emptyMap())): JsonObject {
+        val req = Request.Builder().url(base + path)
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        return execute(req)
+    }
 
-    private fun execute(req: Request): JsonObject = http.newCall(req).execute().use { r ->
-        val s = r.body?.string().orEmpty()
-        if (!r.isSuccessful) throw GmailHttpException(r.code, s)
-        if (s.isBlank()) JsonObject(emptyMap()) else json.parseToJsonElement(s).jsonObject
+    /** Runs a request, waiting and retrying (1s, 2s, 4s, 8s, 16s) whenever Gmail says to slow down. */
+    private suspend fun execute(req: Request): JsonObject {
+        var wait = 1_000L
+        repeat(6) { attempt ->
+            try {
+                return withContext(Dispatchers.IO) {
+                    http.newCall(req).execute().use { r ->
+                        val s = r.body?.string().orEmpty()
+                        if (!r.isSuccessful) throw GmailHttpException(r.code, s)
+                        if (s.isBlank()) JsonObject(emptyMap()) else json.parseToJsonElement(s).jsonObject
+                    }
+                }
+            } catch (e: GmailHttpException) {
+                if (!e.isRateLimit || attempt == 5) throw e
+                delay(wait + (0..500).random())
+                wait *= 2
+            }
+        }
+        error("unreachable")
     }
 }
 
@@ -196,7 +226,8 @@ class GmailProvider @Inject constructor(
     }
 
     private suspend fun fetchAll(token: String, account: AccountEntity, ids: List<String>): List<RawMail> = coroutineScope {
-        ids.chunked(10).flatMap { chunk ->
+        ids.chunked(4).flatMap { chunk ->
+            delay(250)
             chunk.map { id ->
                 async {
                     try {
