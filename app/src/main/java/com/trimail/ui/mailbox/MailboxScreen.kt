@@ -2,6 +2,16 @@ package com.trimail.ui.mailbox
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,56 +25,57 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.ManageAccounts
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QuestionAnswer
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Snooze
+import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Badge
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Tab
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -75,37 +86,68 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.Category
 import com.trimail.domain.model.EmailMessage
+import com.trimail.domain.model.MailAccount
 import com.trimail.domain.model.Mailbox
+import com.trimail.ui.components.BrandBadge
+import com.trimail.ui.components.DeckCard
+import com.trimail.ui.components.DeckIconButton
+import com.trimail.ui.components.DockItem
+import com.trimail.ui.components.FloatingDock
+import com.trimail.ui.components.GradientPill
 import com.trimail.ui.components.MoveDialog
+import com.trimail.ui.components.PillButton
 import com.trimail.ui.components.SnoozeDialog
 import com.trimail.ui.components.SwipeableMessageRow
 import com.trimail.ui.components.relativeTime
 import com.trimail.ui.theme.AccountColors
+import com.trimail.ui.theme.Deck
+import com.trimail.ui.theme.color
 import com.trimail.ui.thread.ThreadContent
 import com.trimail.ui.thread.ThreadViewModel
 import kotlinx.coroutines.launch
 
 typealias ComposeNav = (mode: String, key: String?, to: String?, subject: String?) -> Unit
 
+private data class RadarItem(val box: Mailbox, val label: String, val icon: ImageVector, val color: Color)
+
+private val radar = listOf(
+    RadarItem(Mailbox.INBOX, "All Active", Icons.Default.Inbox, Color(0xFF3B82F6)),
+    RadarItem(Mailbox.NEEDS_REPLY, "Needs Reply", Icons.Default.QuestionAnswer, Color(0xFFF59E0B)),
+    RadarItem(Mailbox.WAITING_ON, "Waiting On", Icons.Default.HourglassTop, Color(0xFF14B8A6)),
+    RadarItem(Mailbox.PINNED, "Pinned", Icons.Default.PushPin, Color(0xFF8B5CF6)),
+    RadarItem(Mailbox.SNOOZED, "Snoozed", Icons.Default.Snooze, Color(0xFFF43F5E)),
+)
+
 private fun Mailbox.icon(): ImageVector = when (this) {
-    Mailbox.INBOX -> Icons.Default.Inbox
-    Mailbox.NEEDS_REPLY -> Icons.Default.QuestionAnswer
-    Mailbox.WAITING_ON -> Icons.Default.HourglassTop
-    Mailbox.SNOOZED -> Icons.Default.Snooze
-    Mailbox.PINNED -> Icons.Default.PushPin
     Mailbox.SENT -> Icons.Default.Send
     Mailbox.ARCHIVE -> Icons.Default.Archive
     Mailbox.TRASH -> Icons.Default.Delete
+    else -> radar.firstOrNull { it.box == this }?.icon ?: Icons.Default.Inbox
 }
+
+/** Everything a message card needs from the screen, bundled so the stream/bucket layouts stay small. */
+private class RowEnv(
+    val vm: MailboxViewModel,
+    val box: Mailbox,
+    val settings: AppSettings,
+    val accounts: Map<String, MailAccount>,
+    val selectedKey: String?,
+    val onCompose: ComposeNav,
+    val onOpen: (String) -> Unit,
+)
 
 @Composable
 fun MailboxScreen(
@@ -119,18 +161,17 @@ fun MailboxScreen(
     val settings by vm.settings.collectAsState()
     val unread by vm.unread.collectAsState()
     val counts by vm.counts.collectAsState()
+    val box by vm.box.collectAsState()
+    val mode by vm.mode.collectAsState()
     val accountFilter by vm.accountFilter.collectAsState()
-    val category by vm.category.collectAsState()
     val query by vm.query.collectAsState()
     val refreshing by vm.refreshing.collectAsState()
     val prompt by vm.prompt.collectAsState()
     val selectedKey by vm.selectedKey.collectAsState()
 
-    val drawer = rememberDrawerState(DrawerValue.Closed)
-    val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val ctx = LocalContext.current
-    var searching by remember { mutableStateOf(false) }
+    val dark = Deck.colors.isDark
     val accountMap = accounts.associateBy { it.id }
 
     LaunchedEffect(vm) {
@@ -140,6 +181,8 @@ fun MailboxScreen(
             } else snackbar.showSnackbar(msg)
         }
     }
+    // Streams already split by account, so a stale account filter would hide whole columns.
+    LaunchedEffect(mode) { if (mode == DeckMode.STREAMS) vm.accountFilter.value = null }
 
     when (val p = prompt) {
         is PendingPrompt.Snooze -> SnoozeDialog(onDismiss = { vm.prompt.value = null }) { vm.snooze(p.key, it) }
@@ -147,212 +190,555 @@ fun MailboxScreen(
         null -> Unit
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawer,
-        drawerContent = {
-            ModalDrawerSheet {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(
-                        "TriMail", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(start = 28.dp, top = 20.dp, bottom = 12.dp),
-                    )
-                    Mailbox.entries.forEach { b ->
-                        val badge = when (b) {
-                            Mailbox.INBOX -> unread.values.sum()
-                            else -> counts[b] ?: 0
+    val env = RowEnv(vm, box, settings, accountMap, selectedKey, onCompose) { vm.selectedKey.value = it }
+
+    Scaffold(
+        containerColor = Deck.colors.background,
+        topBar = {
+            CommandBar(
+                query = query,
+                onQuery = { vm.query.value = it },
+                refreshing = refreshing,
+                onSync = { vm.refresh() },
+                dark = dark,
+                onToggleTheme = { vm.setTheme(!dark) },
+                needsReauth = accounts.any { it.needsReauth },
+                onSelectBox = { vm.box.value = it },
+                onNavigate = onNavigate,
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar, Modifier.padding(bottom = 88.dp)) },
+    ) { padding ->
+        BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
+            val wide = maxWidth >= 720.dp
+            val compact = maxWidth < 600.dp
+            Column(Modifier.fillMaxSize()) {
+                TriageRadar(box, counts, unread.values.sum()) { vm.box.value = it }
+                PullToRefreshBox(isRefreshing = refreshing, onRefresh = { vm.refresh() }, modifier = Modifier.fillMaxSize()) {
+                    when {
+                        accounts.isEmpty() -> EmptyState("No accounts yet", "Add your Gmail and Yahoo accounts to light up the deck.") {
+                            PillButton("Add accounts", { onNavigate("accounts") }, icon = Icons.Default.ManageAccounts, filled = true)
                         }
-                        NavigationDrawerItem(
-                            label = { Text(b.title) },
-                            icon = { Icon(b.icon(), null) },
-                            selected = b == vm.box,
-                            badge = { if (badge > 0) Text(badge.toString()) },
-                            onClick = { scope.launch { drawer.close() }; if (b != vm.box) onNavigate("mailbox/${b.name}") },
-                            modifier = Modifier.padding(horizontal = 12.dp),
+                        query.isNotBlank() -> MessageList(
+                            messages, env, header = "${messages.size} result${if (messages.size == 1) "" else "s"} for “$query”",
+                            emptyTitle = "No results for “$query”",
                         )
+                        mode == DeckMode.STREAMS -> TriStream(accounts, messages, unread, env, wide)
+                        else -> Buckets(accounts, messages, accountFilter, env, wide) { vm.accountFilter.value = it }
                     }
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 28.dp))
-                    NavigationDrawerItem(
-                        label = { Text("Packages & Bills") }, icon = { Icon(Icons.Default.LocalShipping, null) },
-                        selected = false, onClick = { scope.launch { drawer.close() }; onNavigate("tracker") },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Auto-Clean") }, icon = { Icon(Icons.Default.CleaningServices, null) },
-                        selected = false, onClick = { scope.launch { drawer.close() }; onNavigate("clean") },
-                        badge = { if (settings.autoClean.enabled) Text("On") },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Sender rules") }, icon = { Icon(Icons.Default.Rule, null) },
-                        selected = false, onClick = { scope.launch { drawer.close() }; onNavigate("rules") },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Accounts") }, icon = { Icon(Icons.Default.ManageAccounts, null) },
-                        selected = false, onClick = { scope.launch { drawer.close() }; onNavigate("accounts") },
-                        badge = { if (accounts.any { it.needsReauth }) Icon(Icons.Default.Warning, null, tint = Color(0xFFD93025)) },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Settings") }, icon = { Icon(Icons.Default.Settings, null) },
-                        selected = false, onClick = { scope.launch { drawer.close() }; onNavigate("settings") },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                    Spacer(Modifier.height(16.dp))
                 }
             }
-        },
-    ) {
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Menu") }
-                    },
-                    title = {
-                        if (searching) {
-                            TextField(
-                                value = query, onValueChange = { vm.query.value = it },
-                                placeholder = { Text("Search all mail") }, singleLine = true,
-                                colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
-                                ),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        } else Text(vm.box.title)
-                    },
-                    actions = {
-                        IconButton(onClick = { searching = !searching; if (!searching) vm.query.value = "" }) {
-                            Icon(if (searching) Icons.Default.Close else Icons.Default.Search, "Search")
-                        }
-                    },
-                )
-            },
-            floatingActionButton = {
-                ExtendedFloatingActionButton(
-                    onClick = { onCompose("NEW", null, null, null) },
-                    icon = { Icon(Icons.Default.Edit, null) },
-                    text = { Text("Compose") },
-                )
-            },
-            snackbarHost = { SnackbarHost(snackbar) },
-        ) { padding ->
-            Column(Modifier.padding(padding).fillMaxSize()) {
-                // Account quick-filter bar
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    item {
-                        FilterChip(
-                            selected = accountFilter == null, onClick = { vm.accountFilter.value = null },
-                            label = { Text("All" + unread.values.sum().takeIf { it > 0 }?.let { " · $it" }.orEmpty()) },
-                        )
-                    }
-                    items(accounts, key = { it.id }) { a ->
-                        val c = AccountColors.of(a.colorIndex)
-                        FilterChip(
-                            selected = accountFilter == a.id,
-                            onClick = { vm.accountFilter.value = if (accountFilter == a.id) null else a.id },
-                            leadingIcon = { Box(Modifier.size(10.dp).padding(0.dp)) { Badge(containerColor = c) } },
-                            label = { Text(a.label + (unread[a.id]?.takeIf { it > 0 }?.let { " · $it" } ?: "")) },
-                        )
-                    }
-                }
-                if (vm.box == Mailbox.INBOX && query.isBlank()) {
-                    val tabs = Category.entries
-                    ScrollableTabRow(selectedTabIndex = category?.let { tabs.indexOf(it) + 1 } ?: 0, edgePadding = 8.dp) {
-                        Tab(selected = category == null, onClick = { vm.category.value = null }, text = { Text("All") })
-                        tabs.forEach { c ->
-                            Tab(selected = category == c, onClick = { vm.category.value = c }, text = { Text(c.short) })
-                        }
-                    }
-                }
-                if (accounts.isEmpty()) {
-                    EmptyState("No accounts yet", "Add your Gmail and Yahoo accounts to get started.") {
-                        TextButton(onClick = { onNavigate("accounts") }) { Text("Add accounts") }
-                    }
-                    return@Column
-                }
 
-                BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val twoPane = maxWidth >= 720.dp
-                    val list: @Composable (Modifier) -> Unit = { mod ->
-                        PullToRefreshBox(isRefreshing = refreshing, onRefresh = { vm.refresh() }, modifier = mod) {
-                            if (messages.isEmpty()) {
-                                EmptyState(emptyTitle(vm.box, query), "Pull down to sync.") {}
-                            } else {
-                                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-                                    items(messages, key = { it.key }) { m ->
-                                        SwipeableMessageRow(
-                                            message = m,
-                                            account = accountMap[m.accountId],
-                                            swipeLeft = settings.swipeLeft,
-                                            swipeRight = settings.swipeRight,
-                                            selected = twoPane && m.key == selectedKey,
-                                            onSwipe = { vm.onSwipe(m, it) },
-                                            onClick = {
-                                                if (twoPane) { vm.selectedKey.value = m.key } else { onOpenThread(m.key) }
-                                                Unit
-                                            },
-                                            trailing = { Trailing(vm, m, onCompose) },
-                                        )
-                                        HorizontalDivider(Modifier.padding(start = 68.dp), thickness = 0.5.dp)
-                                    }
-                                }
-                            }
-                        }
+            FloatingDock(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .widthIn(max = 560.dp),
+            ) {
+                DockItem(Icons.Default.ViewColumn, "Tri-Stream", mode == DeckMode.STREAMS) { vm.mode.value = DeckMode.STREAMS }
+                DockItem(Icons.Default.GridView, "Buckets", mode == DeckMode.BUCKETS) { vm.mode.value = DeckMode.BUCKETS }
+                DockItem(Icons.Default.LocalShipping, if (compact) "Packages" else "Packages & Bills", false) { onNavigate("tracker") }
+                DockItem(Icons.Default.CleaningServices, "Auto-Clean", false) { onNavigate("clean") }
+                GradientPill(if (compact) null else "Compose", Icons.Default.Edit, { onCompose("NEW", null, null, null) })
+            }
+
+            ThreadOverlay(selectedKey, wide, onClose = { vm.selectedKey.value = null }, onCompose = onCompose)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- command bar & radar
+
+@Composable
+private fun CommandBar(
+    query: String,
+    onQuery: (String) -> Unit,
+    refreshing: Boolean,
+    onSync: () -> Unit,
+    dark: Boolean,
+    onToggleTheme: () -> Unit,
+    needsReauth: Boolean,
+    onSelectBox: (Mailbox) -> Unit,
+    onNavigate: (String) -> Unit,
+) {
+    val deck = Deck.colors
+    var menu by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(deck.background)
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        BrandBadge()
+        Row(
+            Modifier
+                .weight(1f)
+                .height(40.dp)
+                .clip(Deck.pillShape)
+                .background(deck.elevated)
+                .border(1.dp, deck.border, Deck.pillShape)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Default.Search, null, tint = deck.textMuted, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text("Search all 3 inboxes", color = deck.textMuted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQuery,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (query.isNotEmpty()) {
+                Icon(
+                    Icons.Default.Close, "Clear search", tint = deck.textMuted,
+                    modifier = Modifier.size(18.dp).clip(CircleShape).clickable { onQuery("") },
+                )
+            }
+        }
+        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            if (refreshing) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            else DeckIconButton(Icons.Default.Refresh, "Sync now", onSync)
+        }
+        DeckIconButton(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode, "Toggle theme", onToggleTheme)
+        Box {
+            DeckIconButton(
+                if (needsReauth) Icons.Default.Warning else Icons.Default.MoreVert, "More", { menu = true },
+                tint = if (needsReauth) Color(0xFFF43F5E) else null,
+            )
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                listOf(Mailbox.SENT, Mailbox.ARCHIVE, Mailbox.TRASH).forEach { b ->
+                    DropdownMenuItem(
+                        text = { Text(b.title) }, leadingIcon = { Icon(b.icon(), null) },
+                        onClick = { menu = false; onSelectBox(b) },
+                    )
+                }
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text("Sender rules") }, leadingIcon = { Icon(Icons.Default.Rule, null) }, onClick = { menu = false; onNavigate("rules") })
+                DropdownMenuItem(
+                    text = { Text(if (needsReauth) "Accounts — reconnect needed" else "Accounts") },
+                    leadingIcon = { Icon(Icons.Default.ManageAccounts, null) },
+                    onClick = { menu = false; onNavigate("accounts") },
+                )
+                DropdownMenuItem(text = { Text("Settings") }, leadingIcon = { Icon(Icons.Default.Settings, null) }, onClick = { menu = false; onNavigate("settings") })
+            }
+        }
+    }
+}
+
+@Composable
+private fun TriageRadar(box: Mailbox, counts: Map<Mailbox, Int>, unreadTotal: Int, onSelect: (Mailbox) -> Unit) {
+    val chips = radar + if (radar.none { it.box == box }) listOf(RadarItem(box, box.title, box.icon(), Color(0xFF64748B))) else emptyList()
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(chips, key = { it.box.name }) { item ->
+            val selected = item.box == box
+            val count = when (item.box) {
+                Mailbox.INBOX -> unreadTotal
+                else -> counts[item.box] ?: 0
+            }
+            val deck = Deck.colors
+            Row(
+                Modifier
+                    .clip(Deck.pillShape)
+                    .background(if (selected) item.color.copy(alpha = 0.18f) else deck.card)
+                    .border(1.dp, if (selected) item.color.copy(alpha = 0.6f) else deck.border, Deck.pillShape)
+                    .clickable { onSelect(item.box) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(item.icon, null, tint = item.color, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    item.label, style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (selected) MaterialTheme.colorScheme.onSurface else deck.textMuted,
+                )
+                if (count > 0 || item.box != Mailbox.INBOX) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        Modifier
+                            .clip(Deck.pillShape)
+                            .background(if (count > 0) item.color else deck.elevated)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            if (count > 99) "99+" else count.toString(),
+                            style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                            color = if (count > 0) Color.White else deck.textMuted,
+                        )
                     }
-                    if (twoPane) {
-                        Row(Modifier.fillMaxSize()) {
-                            list(Modifier.weight(0.42f).fillMaxHeight())
-                            VerticalDivider()
-                            Box(Modifier.weight(0.58f).fillMaxHeight()) {
-                                val key = selectedKey
-                                if (key == null) {
-                                    EmptyState("Select a conversation", "Your messages open here.") {}
-                                } else {
-                                    val tvm: ThreadViewModel = hiltViewModel(key = "pane")
-                                    LaunchedEffect(key) { tvm.load(key) }
-                                    ThreadContent(tvm, onBack = null, onCompose = onCompose)
-                                }
-                            }
-                        }
-                    } else list(Modifier.fillMaxSize())
                 }
             }
         }
     }
 }
 
-private fun emptyTitle(box: Mailbox, query: String) = when {
-    query.isNotBlank() -> "No results for “$query”"
-    box == Mailbox.NEEDS_REPLY -> "Nothing needs a reply 🎉"
-    box == Mailbox.WAITING_ON -> "You're not waiting on anyone"
-    box == Mailbox.SNOOZED -> "Nothing snoozed"
-    else -> "All caught up"
+// ---------------------------------------------------------------- tri-stream
+
+@Composable
+private fun TriStream(
+    accounts: List<MailAccount>,
+    messages: List<EmailMessage>,
+    unread: Map<String, Int>,
+    env: RowEnv,
+    wide: Boolean,
+) {
+    val byAccount = remember(messages) { messages.groupBy { it.accountId } }
+    if (wide) {
+        Row(
+            Modifier.fillMaxSize().padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            accounts.forEach { a ->
+                StreamColumn(a, byAccount[a.id].orEmpty(), unread[a.id] ?: 0, env, Modifier.weight(1f).fillMaxHeight())
+            }
+        }
+    } else {
+        val pager = rememberPagerState(pageCount = { accounts.size })
+        val scope = rememberCoroutineScope()
+        Column(Modifier.fillMaxSize()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(accounts.size) { i ->
+                    val a = accounts[i]
+                    val c = AccountColors.of(a.colorIndex)
+                    val selected = pager.currentPage == i
+                    Row(
+                        Modifier
+                            .clip(Deck.pillShape)
+                            .background(if (selected) c else c.copy(alpha = 0.12f))
+                            .clickable { scope.launch { pager.animateScrollToPage(i) } }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            a.label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
+                            color = if (selected) Color.White else c,
+                        )
+                        val n = unread[a.id] ?: 0
+                        if (n > 0) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(n.toString(), style = MaterialTheme.typography.labelSmall, color = if (selected) Color.White else c)
+                        }
+                    }
+                }
+            }
+            HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 12.dp), pageSpacing = 12.dp) { page ->
+                val a = accounts[page]
+                StreamColumn(a, byAccount[a.id].orEmpty(), unread[a.id] ?: 0, env, Modifier.fillMaxSize(), showHeader = false)
+            }
+        }
+    }
 }
 
 @Composable
-private fun Trailing(vm: MailboxViewModel, m: EmailMessage, onCompose: ComposeNav) {
-    when (vm.box) {
-        Mailbox.NEEDS_REPLY -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
-            AssistChip(onClick = { onCompose("REPLY", m.key, null, null) }, label = { Text("Reply") })
-            AssistChip(onClick = { vm.dismissFollowUp(m.key) }, label = { Text("No reply needed") })
+private fun StreamColumn(
+    account: MailAccount,
+    list: List<EmailMessage>,
+    unread: Int,
+    env: RowEnv,
+    modifier: Modifier,
+    showHeader: Boolean = true,
+) {
+    val c = AccountColors.of(account.colorIndex)
+    val deck = Deck.colors
+    LazyColumn(
+        modifier,
+        contentPadding = PaddingValues(top = 4.dp, bottom = 120.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (showHeader) {
+            item(key = "header_${account.id}") {
+                DeckCard(tint = c, contentPadding = 12.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(c))
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(account.label, fontWeight = FontWeight.Bold, color = c)
+                            Text(account.email, style = MaterialTheme.typography.labelSmall, color = deck.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text("${list.size} · $unread new", style = MaterialTheme.typography.labelMedium, color = deck.textMuted)
+                    }
+                }
+            }
+        } else {
+            item(key = "sub_${account.id}") {
+                Text(
+                    "${account.email} · ${list.size} conversations · $unread unread",
+                    style = MaterialTheme.typography.labelSmall, color = deck.textMuted,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                )
+            }
+        }
+        if (list.isEmpty()) {
+            item(key = "empty_${account.id}") {
+                DeckCard(contentPadding = 20.dp, modifier = Modifier.fillMaxWidth()) {
+                    Text("Stream clear ✨", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (account.needsReauth) "Sign-in needed — reconnect in Accounts" else "Nothing here for ${account.label}.",
+                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
+                    )
+                }
+            }
+        }
+        items(list, key = { it.key }) { m -> DeckMessage(m, env) }
+    }
+}
+
+// ---------------------------------------------------------------- buckets
+
+@Composable
+private fun Buckets(
+    accounts: List<MailAccount>,
+    messages: List<EmailMessage>,
+    accountFilter: String?,
+    env: RowEnv,
+    wide: Boolean,
+    onFilter: (String?) -> Unit,
+) {
+    val byCat = remember(messages) { messages.groupBy { it.category } }
+    var selected by remember { mutableStateOf(Category.PRIMARY) }
+    Column(Modifier.fillMaxSize()) {
+        AccountFilterRow(accounts, accountFilter, onFilter)
+        if (wide) {
+            val cats = Category.entries
+            Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                cats.chunked(2).forEachIndexed { rowIdx, pair ->
+                    Row(
+                        Modifier.weight(1f).fillMaxWidth().padding(bottom = if (rowIdx == 1) 84.dp else 0.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        pair.forEach { c -> BucketPanel(c, byCat[c].orEmpty(), env, Modifier.weight(1f).fillMaxHeight()) }
+                    }
+                }
+            }
+        } else {
+            val list = byCat[selected].orEmpty()
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "tiles") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Category.entries.chunked(2).forEach { pair ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                pair.forEach { c ->
+                                    BucketTile(c, byCat[c].orEmpty(), c == selected, Modifier.weight(1f)) { selected = c }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (list.isEmpty()) {
+                    item(key = "empty") {
+                        Text(
+                            "No ${selected.short.lowercase()} mail here.", color = Deck.colors.textMuted,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+                items(list, key = { it.key }) { m -> DeckMessage(m, env) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountFilterRow(accounts: List<MailAccount>, accountFilter: String?, onFilter: (String?) -> Unit) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(key = "all") {
+            PillButton("All accounts", { onFilter(null) }, color = MaterialTheme.colorScheme.primary, filled = accountFilter == null)
+        }
+        items(accounts, key = { it.id }) { a ->
+            PillButton(
+                a.label, { onFilter(if (accountFilter == a.id) null else a.id) },
+                color = AccountColors.of(a.colorIndex), filled = accountFilter == a.id,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BucketTile(c: Category, list: List<EmailMessage>, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val col = c.color()
+    val unread = list.count { !it.isRead }
+    Column(
+        modifier
+            .clip(Deck.containerShape)
+            .background(if (selected) col.copy(alpha = 0.18f) else Deck.colors.card)
+            .border(1.dp, if (selected) col.copy(alpha = 0.6f) else Deck.colors.border, Deck.containerShape)
+            .clickable(onClick = onClick)
+            .padding(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(col))
+            Spacer(Modifier.width(6.dp))
+            Text(c.short, fontWeight = FontWeight.Bold, color = col)
+        }
+        Text(list.size.toString(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Black)
+        Text(
+            if (unread > 0) "$unread unread" else list.firstOrNull()?.let { "Latest ${relativeTime(it.dateMillis)}" } ?: "Empty",
+            style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
+        )
+    }
+}
+
+@Composable
+private fun BucketPanel(c: Category, list: List<EmailMessage>, env: RowEnv, modifier: Modifier) {
+    val col = c.color()
+    Column(
+        modifier
+            .clip(Deck.containerShape)
+            .background(Deck.colors.card.copy(alpha = 0.6f))
+            .border(1.dp, Deck.colors.border, Deck.containerShape)
+            .padding(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+            Box(Modifier.size(10.dp).clip(CircleShape).background(col))
+            Spacer(Modifier.width(8.dp))
+            Text(c.title, fontWeight = FontWeight.Bold, color = col, modifier = Modifier.weight(1f))
+            Text("${list.size}", style = MaterialTheme.typography.labelLarge, color = Deck.colors.textMuted)
+        }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(top = 6.dp, bottom = 8.dp)) {
+            if (list.isEmpty()) item { Text("All clear", color = Deck.colors.textMuted, modifier = Modifier.padding(8.dp)) }
+            items(list, key = { it.key }) { m -> DeckMessage(m, env) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- shared list pieces
+
+@Composable
+private fun MessageList(messages: List<EmailMessage>, env: RowEnv, header: String, emptyTitle: String) {
+    if (messages.isEmpty()) {
+        EmptyState(emptyTitle, "Search covers subjects, senders, bodies and attachment names.") {}
+        return
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(key = "hdr") { Text(header, style = MaterialTheme.typography.labelMedium, color = Deck.colors.textMuted, modifier = Modifier.padding(4.dp)) }
+        items(messages, key = { it.key }) { m -> DeckMessage(m, env) }
+    }
+}
+
+@Composable
+private fun DeckMessage(m: EmailMessage, env: RowEnv) {
+    SwipeableMessageRow(
+        message = m,
+        account = env.accounts[m.accountId],
+        swipeLeft = env.settings.swipeLeft,
+        swipeRight = env.settings.swipeRight,
+        selected = m.key == env.selectedKey,
+        onSwipe = { env.vm.onSwipe(m, it) },
+        onClick = { env.onOpen(m.key) },
+        waiting = env.box == Mailbox.WAITING_ON,
+        trailing = { Trailing(env, m) },
+    )
+}
+
+@Composable
+private fun Trailing(env: RowEnv, m: EmailMessage) {
+    val vm = env.vm
+    val accent = env.accounts[m.accountId]?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
+    when (env.box) {
+        Mailbox.NEEDS_REPLY -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+            PillButton("Reply", { env.onCompose("REPLY", m.key, null, null) }, color = accent, filled = true)
+            PillButton("No reply needed", { vm.dismissFollowUp(m.key) }, color = Deck.colors.textMuted)
         }
         Mailbox.WAITING_ON -> Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(top = 4.dp),
+            modifier = Modifier.padding(top = 10.dp),
         ) {
-            Text("Sent ${relativeTime(m.dateMillis)} · no reply", style = MaterialTheme.typography.labelSmall)
-            AssistChip(onClick = { onCompose("NUDGE", m.key, null, null) }, label = { Text("Nudge") })
-            AssistChip(onClick = { vm.dismissFollowUp(m.key) }, label = { Text("Done") })
+            PillButton("Nudge", { env.onCompose("NUDGE", m.key, null, null) }, color = accent, filled = true)
+            PillButton("Done", { vm.dismissFollowUp(m.key) }, color = Deck.colors.textMuted)
         }
-        Mailbox.SNOOZED -> AssistChip(onClick = { vm.unsnooze(m.key) }, label = { Text("Unsnooze now") })
+        Mailbox.SNOOZED -> Row(Modifier.padding(top = 10.dp)) {
+            PillButton("Unsnooze now", { vm.unsnooze(m.key) }, color = Color(0xFFF59E0B))
+        }
         Mailbox.INBOX -> if (m.category == Category.NEWSLETTERS && m.listUnsubscribe != null) {
-            AssistChip(onClick = { vm.unsubscribe(m.key) }, label = { Text("Unsubscribe") })
+            Row(Modifier.padding(top = 10.dp)) {
+                PillButton("Unsubscribe", { vm.unsubscribe(m.key) }, icon = Icons.Default.AutoAwesome, color = Category.NEWSLETTERS.color())
+            }
         }
         else -> Unit
+    }
+}
+
+// ---------------------------------------------------------------- thread slide-over
+
+@Composable
+private fun ThreadOverlay(selectedKey: String?, wide: Boolean, onClose: () -> Unit, onCompose: ComposeNav) {
+    if (wide) {
+        var lastKey by remember { mutableStateOf<String?>(null) }
+        if (selectedKey != null) lastKey = selectedKey
+        BackHandler(enabled = selectedKey != null, onBack = onClose)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val sheetWidth = (maxWidth * 0.55f).coerceIn(420.dp, 680.dp)
+            AnimatedVisibility(visible = selectedKey != null, enter = fadeIn(), exit = fadeOut()) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClose),
+                )
+            }
+            AnimatedVisibility(
+                visible = selectedKey != null,
+                enter = slideInHorizontally { it },
+                exit = slideOutHorizontally { it },
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                Surface(
+                    color = Deck.colors.card,
+                    shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
+                    modifier = Modifier
+                        .width(sheetWidth)
+                        .fillMaxHeight()
+                        .border(1.dp, Deck.colors.border, RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp)),
+                ) {
+                    lastKey?.let { key ->
+                        val tvm: ThreadViewModel = hiltViewModel(key = "deck_pane")
+                        LaunchedEffect(key) { tvm.load(key) }
+                        ThreadContent(tvm, onBack = onClose, onCompose = onCompose, embedded = true)
+                    }
+                }
+            }
+        }
+    } else if (selectedKey != null) {
+        val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = onClose,
+            sheetState = sheet,
+            containerColor = Deck.colors.card,
+            dragHandle = { BottomSheetDefaults.DragHandle() },
+        ) {
+            val tvm: ThreadViewModel = hiltViewModel(key = "deck_sheet")
+            LaunchedEffect(selectedKey) { tvm.load(selectedKey) }
+            Box(Modifier.fillMaxHeight(0.94f)) {
+                ThreadContent(tvm, onBack = onClose, onCompose = onCompose, embedded = true)
+            }
+        }
     }
 }
 
@@ -363,10 +749,10 @@ fun EmptyState(title: String, subtitle: String, action: @Composable () -> Unit) 
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         Spacer(Modifier.height(4.dp))
-        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        Spacer(Modifier.width(8.dp))
+        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = Deck.colors.textMuted, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(16.dp))
         action()
     }
 }

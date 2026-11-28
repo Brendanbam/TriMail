@@ -113,10 +113,17 @@ class MailRepositoryImpl @Inject constructor(
         messages.observeUnreadCounts().map { l -> l.associate { it.accountId to it.count } }
 
     override fun observeMailboxCounts(): Flow<Map<Mailbox, Int>> = combine(
+        observeMailbox(Mailbox.INBOX, null, null),
         observeMailbox(Mailbox.NEEDS_REPLY, null, null),
         observeMailbox(Mailbox.WAITING_ON, null, null),
         observeMailbox(Mailbox.SNOOZED, null, null),
-    ) { a, b, c -> mapOf(Mailbox.NEEDS_REPLY to a.size, Mailbox.WAITING_ON to b.size, Mailbox.SNOOZED to c.size) }
+        observeMailbox(Mailbox.PINNED, null, null),
+    ) { inbox, reply, waiting, snoozed, pinned ->
+        mapOf(
+            Mailbox.INBOX to inbox.size, Mailbox.NEEDS_REPLY to reply.size, Mailbox.WAITING_ON to waiting.size,
+            Mailbox.SNOOZED to snoozed.size, Mailbox.PINNED to pinned.size,
+        )
+    }
 
     override fun observePackages() = messages.observePackages().domain()
     override fun observeBills() = messages.observeBills().domain()

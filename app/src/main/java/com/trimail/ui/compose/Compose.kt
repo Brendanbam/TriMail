@@ -5,7 +5,18 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import com.trimail.ui.components.DeckCard
+import com.trimail.ui.components.DeckIconButton
+import com.trimail.ui.components.PillButton
+import com.trimail.ui.theme.Deck
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
@@ -248,63 +259,90 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
         body = TextFieldValue(t.substring(0, lineStart) + "- " + t.substring(lineStart), TextRange(body.selection.max + 2))
     }
 
+    val deck = Deck.colors
+    val from = s.accounts.firstOrNull { it.id == s.fromId }
+    val accent = from?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = deck.card, unfocusedContainerColor = deck.card,
+        focusedBorderColor = accent, unfocusedBorderColor = deck.border,
+    )
+
     Scaffold(
+        containerColor = deck.background,
         topBar = {
-            TopAppBar(
-                navigationIcon = { IconButton(onClick = onDone) { Icon(Icons.Default.Close, "Discard") } },
-                title = { Text(if (s.replyKey != null && !s.isForward) "Reply" else if (s.isForward) "Forward" else "New message") },
-                actions = {
-                    IconButton(onClick = { picker.launch("*/*") }) { Icon(Icons.Default.AttachFile, "Attach") }
-                    if (s.sending) CircularProgressIndicator(Modifier.size(24.dp).padding(end = 4.dp), strokeWidth = 2.dp)
-                    else IconButton(onClick = { vm.send(body.text) }) { Icon(Icons.Default.Send, "Send") }
-                },
-            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(deck.background)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DeckIconButton(Icons.Default.Close, "Discard", onDone)
+                Text(
+                    if (s.replyKey != null && !s.isForward) "Reply" else if (s.isForward) "Forward" else "New message",
+                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f),
+                )
+                DeckIconButton(Icons.Default.AttachFile, "Attach", { picker.launch("*/*") })
+                if (s.sending) {
+                    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) }
+                } else {
+                    PillButton("Send", { vm.send(body.text) }, icon = Icons.Default.Send, color = accent, filled = true)
+                }
+            }
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
-            // Send From selector
-            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                val from = s.accounts.firstOrNull { it.id == s.fromId }
-                TextButton(onClick = { fromMenu = true }) {
-                    from?.let { Badge(containerColor = AccountColors.of(it.colorIndex)) }
-                    Spacer(Modifier.width(8.dp))
-                    Text("From: " + (from?.let { "${it.label} · ${it.email}" } ?: "choose account"))
-                    Icon(Icons.Default.ArrowDropDown, null)
-                }
-                DropdownMenu(expanded = fromMenu, onDismissRequest = { fromMenu = false }) {
+        Column(
+            Modifier.padding(padding).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Send From — one pill per account, coloured by account; defaults to the account that received the original.
+            DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 12.dp) {
+                Text("SEND FROM", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = deck.textMuted)
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     s.accounts.forEach { a ->
-                        DropdownMenuItem(
-                            leadingIcon = { Badge(containerColor = AccountColors.of(a.colorIndex)) },
-                            text = { Text("${a.label} · ${a.email}") },
-                            onClick = { fromMenu = false; vm.update { it.copy(fromId = a.id) } },
-                        )
+                        PillButton(a.label, { vm.update { it.copy(fromId = a.id) } }, color = AccountColors.of(a.colorIndex), filled = a.id == s.fromId)
                     }
                 }
+                from?.let {
+                    Text(it.email, style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 8.dp))
+                }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = s.to, onValueChange = { v -> vm.update { it.copy(to = v) } },
                     label = { Text("To") }, singleLine = true, modifier = Modifier.weight(1f),
+                    shape = Deck.cardShape, colors = fieldColors,
                 )
-                TextButton(onClick = { vm.update { it.copy(showCc = !it.showCc) } }) { Text("Cc/Bcc") }
+                Spacer(Modifier.width(8.dp))
+                PillButton("Cc/Bcc", { vm.update { it.copy(showCc = !it.showCc) } }, color = deck.textMuted, filled = false)
             }
             if (s.showCc) {
                 OutlinedTextField(
                     value = s.cc, onValueChange = { v -> vm.update { it.copy(cc = v) } }, label = { Text("Cc") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
                 )
                 OutlinedTextField(
                     value = s.bcc, onValueChange = { v -> vm.update { it.copy(bcc = v) } }, label = { Text("Bcc") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
                 )
             }
             OutlinedTextField(
                 value = s.subject, onValueChange = { v -> vm.update { it.copy(subject = v) } }, label = { Text("Subject") },
-                singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
             )
-            // Formatting toolbar (light markdown → HTML on send)
-            Row(Modifier.padding(horizontal = 8.dp)) {
+            // Pill markdown toolbar (light markdown → HTML on send)
+            Row(
+                Modifier
+                    .clip(Deck.pillShape)
+                    .background(deck.elevated)
+                    .border(1.dp, deck.border, Deck.pillShape)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 IconButton(onClick = { wrap("**") }) { Icon(Icons.Default.FormatBold, "Bold") }
                 IconButton(onClick = { wrap("*") }) { Icon(Icons.Default.FormatItalic, "Italic") }
                 IconButton(onClick = { bullet() }) { Icon(Icons.Default.FormatListBulleted, "Bullet") }
@@ -312,36 +350,36 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
             }
             OutlinedTextField(
                 value = body, onValueChange = { body = it }, placeholder = { Text("Write your message…") },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp).padding(horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp), shape = Deck.containerShape, colors = fieldColors,
             )
             if (s.files.isNotEmpty()) {
-                FlowRow(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     s.files.forEach { f ->
-                        InputChip(
-                            selected = false,
-                            onClick = { vm.update { it.copy(files = it.files - f) } },
-                            label = { Text("${f.name} · ${formatSize(f.size)}") },
-                            trailingIcon = { Icon(Icons.Default.Close, "Remove") },
+                        PillButton(
+                            "${f.name} · ${formatSize(f.size)}  ✕", { vm.update { it.copy(files = it.files - f) } },
+                            icon = Icons.Default.AttachFile, color = accent,
                         )
                     }
                 }
             }
             if (s.quotedText.isNotBlank()) {
-                HorizontalDivider(Modifier.padding(16.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp)) {
-                    Text(
-                        if (s.isForward) "Forwarded message attached below" else "Quoted text",
-                        style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { vm.update { it.copy(includeQuote = !it.includeQuote) } }) {
-                        Text(if (s.includeQuote) "Remove" else "Include")
+                DeckCard(modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp), contentPadding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (s.isForward) "Forwarded message" else "Quoted text",
+                            style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f),
+                        )
+                        PillButton(
+                            if (s.includeQuote) "Remove" else "Include",
+                            { vm.update { it.copy(includeQuote = !it.includeQuote) } }, color = deck.textMuted,
+                        )
                     }
-                }
-                if (s.includeQuote) {
-                    Text(
-                        s.quotedText.take(1500), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp),
-                    )
+                    if (s.includeQuote) {
+                        Text(
+                            s.quotedText.take(1500), style = MaterialTheme.typography.bodySmall,
+                            color = deck.textMuted, modifier = Modifier.padding(top = 10.dp),
+                        )
+                    }
                 }
             }
         }

@@ -1,6 +1,18 @@
 package com.trimail.ui.clean
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import com.trimail.ui.components.DeckCard
+import com.trimail.ui.components.DeckSectionLabel
+import com.trimail.ui.components.DeckTopBar
+import com.trimail.ui.components.PillButton
+import com.trimail.ui.components.StatusPill
+import com.trimail.ui.theme.Deck
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -152,105 +164,116 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
     }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Auto-Clean") },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-            )
-        },
+        containerColor = Deck.colors.background,
+        topBar = { DeckTopBar("Auto-Clean", onBack) },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp)) {
+        val deck = Deck.colors
+        LazyColumn(
+            Modifier.padding(padding).fillMaxSize(),
+            contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.CleaningServices, null)
+                DeckCard(tint = MaterialTheme.colorScheme.primary, modifier = Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(Deck.brandGradient),
+                            contentAlignment = Alignment.Center,
+                        ) { Icon(Icons.Default.CleaningServices, null, tint = Color.White) }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("Clean automatically every day", fontWeight = FontWeight.SemiBold)
+                            Text("Clean automatically every day", fontWeight = FontWeight.Bold)
                             Text(
                                 if (all.lastAutoClean > 0) "Last ran ${relativeTime(all.lastAutoClean)}" else "Runs after a background sync, once a day",
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
                             )
                         }
                         Switch(checked = s.enabled, onCheckedChange = { on -> vm.update { it.copy(enabled = on) } })
                     }
                 }
-                Spacer(Modifier.height(16.dp))
             }
 
             item {
-                Text("What gets tidied", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                DaysChoice(Category.NEWSLETTERS, "Newsletters & promos older than", listOf(3, 7, 14, 30), s.promoDays, allowNever = true) { d -> vm.update { it.copy(promoDays = d) } }
-                DaysChoice(Category.RECEIPTS, "Receipts & orders older than", listOf(14, 30, 60, 90), s.receiptDays, allowNever = true) { d -> vm.update { it.copy(receiptDays = d) } }
-                DaysChoice(Category.BILLS, "Bills & subscriptions older than", listOf(60, 90, 180), s.billDays, allowNever = true) { d -> vm.update { it.copy(billDays = d) } }
+                DeckCard(modifier = Modifier.fillMaxWidth()) {
+                    Text("What gets tidied", fontWeight = FontWeight.Bold)
+                    DaysChoice(Category.NEWSLETTERS, "Newsletters & promos older than", listOf(3, 7, 14, 30), s.promoDays, allowNever = true) { d -> vm.update { it.copy(promoDays = d) } }
+                    DaysChoice(Category.RECEIPTS, "Receipts & orders older than", listOf(14, 30, 60, 90), s.receiptDays, allowNever = true) { d -> vm.update { it.copy(receiptDays = d) } }
+                    DaysChoice(Category.BILLS, "Bills & subscriptions older than", listOf(60, 90, 180), s.billDays, allowNever = true) { d -> vm.update { it.copy(billDays = d) } }
 
-                Text("Promos go to", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CleanAction.entries.forEach { a ->
-                        FilterChip(selected = s.promoAction == a, onClick = { vm.update { it.copy(promoAction = a) } }, label = { Text(a.title) })
+                    Text("Promos go to", style = MaterialTheme.typography.bodyMedium, color = deck.textMuted, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CleanAction.entries.forEach { a ->
+                            PillButton(a.title, { vm.update { it.copy(promoAction = a) } }, color = Category.NEWSLETTERS.color(), filled = s.promoAction == a)
+                        }
                     }
+                    Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Only clean mail I've opened", fontWeight = FontWeight.SemiBold)
+                            Text("Unread mail stays put until you've seen it", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                        }
+                        Switch(checked = s.onlyRead, onCheckedChange = { v -> vm.update { it.copy(onlyRead = v) } })
+                    }
+                    Text(
+                        "Never touched: Primary mail, anything pinned, starred, snoozed, labelled by a rule, or waiting on your reply. " +
+                            "Receipts with a tracking number are kept for at least 14 days. Receipts and bills are only ever archived.",
+                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 12.dp),
+                    )
                 }
-                ListItem(
-                    headlineContent = { Text("Only clean mail I've opened") },
-                    supportingContent = { Text("Unread mail stays put until you've seen it") },
-                    trailingContent = { Switch(checked = s.onlyRead, onCheckedChange = { v -> vm.update { it.copy(onlyRead = v) } }) },
-                )
-                Text(
-                    "Never touched: Primary mail, anything pinned, starred, snoozed, labelled by a rule, or waiting on your reply. " +
-                        "Receipts with a tracking number are kept for at least 14 days. Receipts and bills are only ever archived.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(16.dp))
             }
 
             item {
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text(
-                            if (plan.size == 0) "Your inbox is already tidy ✨" else "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        if (plan.size > 0) {
-                            Spacer(Modifier.height(8.dp))
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                plan.byCategory.forEach { (c, n) ->
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        CategoryChip(c); Text(" $n", color = c.color())
-                                    }
-                                }
+                DeckCard(tint = if (plan.size > 0) Category.RECEIPTS.color() else null, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        if (plan.size == 0) "Your inbox is already tidy ✨" else "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}",
+                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                    )
+                    if (plan.size > 0) {
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            plan.byCategory.forEach { (c, n) -> StatusPill("${c.short} · $n", c.color()) }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        if (working) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text("Cleaning…", color = deck.textMuted)
                             }
-                            Spacer(Modifier.height(12.dp))
-                            Button(onClick = { confirm = true }, enabled = !working, modifier = Modifier.fillMaxWidth()) {
-                                if (working) CircularProgressIndicator(Modifier.padding(end = 8.dp).height(18.dp).width(18.dp), strokeWidth = 2.dp)
-                                Text("Clean now")
-                            }
+                        } else {
+                            PillButton(
+                                "Clean now", { confirm = true }, icon = Icons.Default.CleaningServices,
+                                color = Category.RECEIPTS.color(), filled = true, modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
                 }
-                Spacer(Modifier.height(24.dp))
-                Text("Senders you never open", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            }
+
+            item {
+                DeckSectionLabel("Senders you never open")
                 Text(
                     "Bulk senders from the last 90 days where you've left at least half their mail unopened.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
-                if (senders.isEmpty()) Text("None yet — nice.", modifier = Modifier.padding(vertical = 12.dp))
+                if (senders.isEmpty()) Text("None yet — nice.", color = deck.textMuted, modifier = Modifier.padding(4.dp, 12.dp))
             }
 
             items(senders.filter { it.email !in handled }, key = { it.email }) { st ->
-                Column(Modifier.padding(vertical = 8.dp)) {
+                DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
                     Text(st.name.ifBlank { st.email }, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         "${st.email} · ${st.total} emails, ${st.unread} unopened",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (st.unsubscribeKey != null) OutlinedButton(onClick = { vm.unsubscribe(st) }) { Text("Unsubscribe") }
-                        TextButton(onClick = { vm.autoArchive(st) }) { Text("Always archive") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+                        if (st.unsubscribeKey != null) {
+                            PillButton("Unsubscribe", { vm.unsubscribe(st) }, color = Category.NEWSLETTERS.color(), filled = true)
+                        }
+                        PillButton("Always archive", { vm.autoArchive(st) }, color = deck.textMuted)
                     }
                 }
-                HorizontalDivider()
             }
         }
     }
@@ -273,11 +296,12 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
 
 @Composable
 private fun DaysChoice(category: Category, title: String, options: List<Int>, selected: Int, allowNever: Boolean, onPick: (Int) -> Unit) {
-    Column(Modifier.padding(top = 10.dp)) {
-        Text(title, style = MaterialTheme.typography.bodyMedium, color = category.color())
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            options.forEach { d -> FilterChip(selected = selected == d, onClick = { onPick(d) }, label = { Text("$d days") }) }
-            if (allowNever) FilterChip(selected = selected == 0, onClick = { onPick(0) }, label = { Text("Never") })
+    Column(Modifier.padding(top = 12.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyMedium, color = category.color(), fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            options.forEach { d -> PillButton("$d days", { onPick(d) }, color = category.color(), filled = selected == d) }
+            if (allowNever) PillButton("Never", { onPick(0) }, color = category.color(), filled = selected == 0)
         }
     }
 }

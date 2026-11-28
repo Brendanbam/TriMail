@@ -8,6 +8,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.material.icons.filled.Payments
+import com.trimail.ui.components.DeckCard
+import com.trimail.ui.components.DeckTopBar
+import com.trimail.ui.components.PillButton
+import com.trimail.ui.theme.Deck
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -69,19 +76,16 @@ fun TrackerScreen(onBack: () -> Unit, onOpenThread: (String) -> Unit, vm: Tracke
     val map = accounts.associateBy { it.id }
     var tab by remember { mutableIntStateOf(0) }
     val ctx = LocalContext.current
+    val deck = Deck.colors
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Packages & Bills") },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-            )
-        },
+        containerColor = deck.background,
+        topBar = { DeckTopBar("Packages & Bills", onBack) },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            TabRow(selectedTabIndex = tab) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Packages (${packages.size})") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Bills (${bills.size})") })
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillButton("Packages · ${packages.size}", { tab = 0 }, icon = Icons.Default.LocalShipping, color = Category.RECEIPTS.color(), filled = tab == 0)
+                PillButton("Bills · ${bills.size}", { tab = 1 }, icon = Icons.Default.Payments, color = Category.BILLS.color(), filled = tab == 1)
             }
             val list = if (tab == 0) packages else bills
             if (list.isEmpty()) {
@@ -91,7 +95,7 @@ fun TrackerScreen(onBack: () -> Unit, onOpenThread: (String) -> Unit, vm: Tracke
                 ) {}
                 return@Column
             }
-            LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(list, key = { it.key }) { m ->
                     TrackerCard(m, map[m.accountId], isBill = tab == 1, onOpen = { onOpenThread(m.key) }) { url ->
                         runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
@@ -110,31 +114,40 @@ private fun TrackerCard(
     onOpen: () -> Unit,
     onUrl: (String) -> Unit,
 ) {
-    Card(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
-        Column(Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AccountBadge(account)
-                Text(m.displayFrom, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(relativeTime(m.dateMillis), style = MaterialTheme.typography.labelSmall)
+    val tint = if (isBill) Category.BILLS.color() else Category.RECEIPTS.color()
+    DeckCard(modifier = Modifier.fillMaxWidth(), onClick = onOpen) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AccountBadge(account)
+            Text(m.displayFrom, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(relativeTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted)
+        }
+        Text(
+            m.subject, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp),
+        )
+        Spacer(Modifier.height(10.dp))
+        if (isBill) {
+            Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                m.billAmount?.let { Fact("Amount", it, tint) }
+                m.billDueDate?.let { Fact("Due", it, tint) }
+                if (m.billAmount == null && m.billDueDate == null) {
+                    Text("Statement / renewal notice", color = tint, fontWeight = FontWeight.SemiBold)
+                }
             }
-            Text(m.subject, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-            if (isBill) {
-                Text(
-                    listOfNotNull(m.billAmount?.let { "Amount $it" }, m.billDueDate?.let { "Due $it" })
-                        .joinToString(" · ").ifBlank { "Statement / renewal notice" },
-                    color = Category.BILLS.color(), fontWeight = FontWeight.SemiBold,
-                )
-            } else {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    m.tracking.forEach { t ->
-                        AssistChip(
-                            onClick = { onUrl(t.url) },
-                            leadingIcon = { Icon(Icons.Default.LocalShipping, null) },
-                            label = { Text("${t.carrier} ${t.number}") },
-                        )
-                    }
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                m.tracking.forEach { t ->
+                    PillButton("${t.carrier} · ${t.number}", { onUrl(t.url) }, icon = Icons.Default.LocalShipping, color = tint)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun Fact(label: String, value: String, tint: androidx.compose.ui.graphics.Color) {
+    Column {
+        Text(label.uppercase(), style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted)
+        Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = tint)
     }
 }

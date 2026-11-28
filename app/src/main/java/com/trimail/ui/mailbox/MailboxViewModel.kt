@@ -27,6 +27,8 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 /** What the UI should prompt for after a swipe (snooze picker / move picker). */
+enum class DeckMode { STREAMS, BUCKETS }
+
 sealed interface PendingPrompt {
     data class Snooze(val key: String) : PendingPrompt
     data class Move(val key: String) : PendingPrompt
@@ -37,14 +39,19 @@ class MailboxViewModel @Inject constructor(
     savedState: SavedStateHandle,
     private val repo: MailRepository,
     accountRepo: AccountRepository,
-    settingsRepo: SettingsRepository,
+    private val settingsRepo: SettingsRepository,
     private val coordinator: SyncCoordinator,
 ) : ViewModel() {
 
-    val box: Mailbox = runCatching { Mailbox.valueOf(savedState.get<String>("box") ?: "INBOX") }.getOrDefault(Mailbox.INBOX)
+    /** Which triage view / mailbox is showing (switchable in place from the Triage Radar). */
+    val box = MutableStateFlow(
+        runCatching { Mailbox.valueOf(savedState.get<String>("box") ?: "INBOX") }.getOrDefault(Mailbox.INBOX)
+    )
+    val mode = MutableStateFlow(DeckMode.STREAMS)
 
     val accountFilter = MutableStateFlow<String?>(null)
-    val category = MutableStateFlow<Category?>(if (box == Mailbox.INBOX) Category.PRIMARY else null)
+    /** Buckets/streams group client-side, so the database query covers every category. */
+    val category = MutableStateFlow<Category?>(null)
     val query = MutableStateFlow("")
     val refreshing = MutableStateFlow(false)
     val prompt = MutableStateFlow<PendingPrompt?>(null)
@@ -58,14 +65,20 @@ class MailboxViewModel @Inject constructor(
     val unread = repo.observeUnreadCounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
     val counts = repo.observeMailboxCounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val messages = combine(accountFilter, category, query.debounce(200)) { a, c, q -> Triple(a, c, q) }
-        .flatMapLatest { (a, c, q) ->
-            if (q.isNotBlank()) repo.search(q, a) else repo.observeMailbox(box, a, c)
+    val messages = combine(box, accountFilter, category, query.debounce(200)) { b, a, c, q -> Query(b, a, c, q) }
+        .flatMapLatest { q ->
+            if (q.text.isNotBlank()) repo.search(q.text, q.account) else repo.observeMailbox(q.box, q.account, q.category)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private data class Query(val box: Mailbox, val account: String?, val category: Category?, val text: String)
+
     init {
-        if (box == Mailbox.INBOX) refresh(silent = true)
+        if (box.value == Mailbox.INBOX) refresh(silent = true)
+    }
+
+    fun setTheme(dark: Boolean) = viewModelScope.launch {
+        settingsRepo.setThemeMode(if (dark) com.trimail.domain.model.ThemeMode.DARK else com.trimail.domain.model.ThemeMode.LIGHT)
     }
 
     fun refresh(silent: Boolean = false) {

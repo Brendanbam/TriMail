@@ -8,6 +8,18 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.QuestionAnswer
+import com.trimail.ui.theme.Deck
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -96,24 +108,25 @@ fun relativeTime(millis: Long): String {
 
 fun fullTime(millis: Long): String = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(longFmt)
 
-private fun SwipeAction.icon(read: Boolean): ImageVector = when (this) {
+private fun SwipeAction.icon(): ImageVector = when (this) {
     SwipeAction.ARCHIVE -> Icons.Default.Archive
     SwipeAction.DELETE -> Icons.Default.Delete
-    SwipeAction.TOGGLE_READ -> if (read) Icons.Default.MarkEmailRead else Icons.Default.MarkEmailRead
+    SwipeAction.TOGGLE_READ -> Icons.Default.MarkEmailRead
     SwipeAction.SNOOZE -> Icons.Default.Snooze
     SwipeAction.MOVE -> Icons.Default.DriveFileMove
     SwipeAction.NONE -> Icons.Default.Archive
 }
 
 private fun SwipeAction.tint(): Color = when (this) {
-    SwipeAction.ARCHIVE -> Color(0xFF188038)
-    SwipeAction.DELETE -> Color(0xFFD93025)
-    SwipeAction.TOGGLE_READ -> Color(0xFF1A73E8)
-    SwipeAction.SNOOZE -> Color(0xFFE37400)
-    SwipeAction.MOVE -> Color(0xFF7E3FF2)
+    SwipeAction.ARCHIVE -> Color(0xFF10B981)
+    SwipeAction.DELETE -> Color(0xFFF43F5E)
+    SwipeAction.TOGGLE_READ -> Color(0xFF3B82F6)
+    SwipeAction.SNOOZE -> Color(0xFFF59E0B)
+    SwipeAction.MOVE -> Color(0xFF8B5CF6)
     SwipeAction.NONE -> Color.Gray
 }
 
+/** Message card with swipe actions; the swipe background is clipped to the card's rounded shape. */
 @Composable
 fun SwipeableMessageRow(
     message: EmailMessage,
@@ -123,6 +136,8 @@ fun SwipeableMessageRow(
     selected: Boolean,
     onSwipe: (SwipeAction) -> Unit,
     onClick: () -> Unit,
+    waiting: Boolean = false,
+    modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val currentSwipe by rememberUpdatedState(onSwipe)
@@ -138,108 +153,127 @@ fun SwipeableMessageRow(
     )
     SwipeToDismissBox(
         state = state,
+        modifier = modifier.clip(Deck.cardShape),
         enableDismissFromStartToEnd = swipeRight != SwipeAction.NONE,
         enableDismissFromEndToStart = swipeLeft != SwipeAction.NONE,
         backgroundContent = {
             val dir = state.dismissDirection
             val action = if (dir == SwipeToDismissBoxValue.StartToEnd) swipeRight else swipeLeft
             Box(
-                Modifier.fillMaxSize().background(action.tint().copy(alpha = 0.85f)).padding(horizontal = 24.dp),
+                Modifier.fillMaxSize().clip(Deck.cardShape).background(action.tint().copy(alpha = 0.9f)).padding(horizontal = 24.dp),
                 contentAlignment = if (dir == SwipeToDismissBoxValue.StartToEnd) Alignment.CenterStart else Alignment.CenterEnd,
             ) {
                 if (dir != SwipeToDismissBoxValue.Settled) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(action.icon(message.isRead), null, tint = Color.White)
+                        Icon(action.icon(), null, tint = Color.White)
                         Spacer(Modifier.width(8.dp))
-                        Text(action.title, color = Color.White, style = MaterialTheme.typography.labelLarge)
+                        Text(action.title, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         },
     ) {
-        MessageRow(message, account, selected, onClick, trailing)
+        MessageRow(message, account, selected, onClick, waiting = waiting, trailing = trailing)
     }
 }
 
+/**
+ * Rounded 16.dp message card: account-coloured 4.dp accent bar, sender + time, bold subject,
+ * 2-line snippet and compact status pills.
+ */
 @Composable
 fun MessageRow(
     m: EmailMessage,
     account: MailAccount?,
     selected: Boolean = false,
     onClick: () -> Unit,
+    waiting: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    val bg = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface
-    val weight = if (m.isRead) FontWeight.Normal else FontWeight.Bold
-    Surface(color = bg, modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-            val avatarColor = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
-            Box(
-                Modifier.size(40.dp).background(avatarColor.copy(alpha = 0.18f), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    (if (m.isOutgoing) m.to.firstOrNull() ?: "?" else m.displayFrom).trim().take(1).uppercase(),
-                    color = avatarColor, fontWeight = FontWeight.Bold,
-                )
+    val deck = Deck.colors
+    val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
+    val bg = if (selected) accent.copy(alpha = 0.12f).compositeOver(deck.card) else deck.card
+    val unread = !m.isRead
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(Deck.cardShape)
+            .background(bg)
+            .border(1.dp, if (selected) accent.copy(alpha = 0.5f) else deck.border, Deck.cardShape)
+            .drawBehind { drawRect(accent, size = Size(4.dp.toPx(), size.height)) }
+            .clickable(onClick = onClick)
+            .padding(start = 16.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (unread) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+                Spacer(Modifier.width(6.dp))
             }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (m.isOutgoing) "To: ${m.to.firstOrNull().orEmpty()}" else m.displayFrom,
-                        fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (m.pinned) Icon(Icons.Default.PushPin, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        relativeTime(m.dateMillis), style = MaterialTheme.typography.labelSmall,
-                        fontWeight = weight, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Text(
-                    m.subject.ifBlank { "(no subject)" }, fontWeight = weight, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    m.snippet, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                    Modifier.padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AccountBadge(account)
-                    if (m.category != Category.PRIMARY && !m.isOutgoing) CategoryChip(m.category)
-                    m.labels.take(2).forEach { LabelChip(it) }
-                    if (m.hasAttachments) Icon(Icons.Default.AttachFile, null, Modifier.size(14.dp))
-                    if (m.tracking.isNotEmpty()) Icon(Icons.Default.LocalShipping, null, Modifier.size(14.dp))
-                    m.billAmount?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = Category.BILLS.color()) }
-                    m.snoozedUntil?.let {
-                        Text("⏰ ${relativeTime(it)}", style = MaterialTheme.typography.labelSmall, color = Category.BILLS.color())
-                    }
-                }
-                trailing?.invoke()
+            Text(
+                if (m.isOutgoing) "To: ${m.to.firstOrNull().orEmpty()}" else m.displayFrom,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (unread) MaterialTheme.colorScheme.onSurface else deck.textMuted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (m.pinned) {
+                Icon(Icons.Default.PushPin, null, Modifier.size(14.dp), tint = accent)
+                Spacer(Modifier.width(4.dp))
             }
+            if (m.hasAttachments) {
+                Icon(Icons.Default.AttachFile, null, Modifier.size(14.dp), tint = deck.textMuted)
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(relativeTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = deck.textMuted)
         }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            m.subject.ifBlank { "(no subject)" },
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = if (unread) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (m.snippet.isNotBlank()) {
+            Text(
+                m.snippet, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        FlowRow(
+            Modifier.padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            AccountBadge(account)
+            if (m.needsReply && !m.isOutgoing) StatusPill("Needs reply", Color(0xFFF59E0B), Icons.Default.QuestionAnswer)
+            if (waiting) StatusPill("Waiting on", Color(0xFF14B8A6), Icons.Default.HourglassTop)
+            if (m.category != Category.PRIMARY && !m.isOutgoing) CategoryChip(m.category)
+            m.tracking.firstOrNull()?.let { t ->
+                StatusPill(if (m.tracking.size > 1) "${t.carrier} +${m.tracking.size - 1}" else t.carrier, Category.RECEIPTS.color(), Icons.Default.LocalShipping)
+            }
+            if (m.billAmount != null || m.billDueDate != null) {
+                StatusPill(
+                    listOfNotNull(m.billAmount, m.billDueDate?.let { "due $it" }).joinToString(" · "),
+                    Category.BILLS.color(), Icons.Default.Payments,
+                )
+            }
+            m.snoozedUntil?.let { StatusPill(relativeTime(it), Color(0xFFF59E0B), Icons.Default.Snooze) }
+            m.labels.take(2).forEach { LabelChip(it) }
+        }
+        trailing?.invoke()
     }
 }
 
 @Composable
 fun CategoryChip(c: Category) {
-    val col = c.color()
-    Surface(color = col.copy(alpha = 0.12f), contentColor = col, shape = RoundedCornerShape(4.dp)) {
-        Text(c.short, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
-    }
+    StatusPill(c.short, c.color())
 }
 
 @Composable
 fun LabelChip(text: String) {
-    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = RoundedCornerShape(4.dp)) {
-        Text(text, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
-    }
+    StatusPill(text, MaterialTheme.colorScheme.tertiary, Icons.Default.Label)
 }
 
 @Composable
