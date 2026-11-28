@@ -87,6 +87,10 @@ import com.trimail.ui.components.CategoryChip
 import com.trimail.ui.components.DeckCard
 import com.trimail.ui.components.DeckIconButton
 import com.trimail.ui.components.HtmlMessageView
+import com.trimail.ui.components.ImagePolicy
+import com.trimail.domain.classify.EmailSafety
+import com.trimail.domain.model.ImageMode
+import androidx.compose.material.icons.filled.Warning
 import com.trimail.ui.components.LabelChip
 import com.trimail.ui.components.MoveDialog
 import com.trimail.ui.components.PillButton
@@ -372,7 +376,8 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                     m = m,
                     account = accountMap[m.accountId],
                     initiallyExpanded = m.key == lastKey || m.key == head.key || !m.isRead,
-                    blockImages = settings.blockRemoteImages && m.key !in allowed,
+                    imageMode = settings.imageMode,
+                    imagesAllowed = m.key in allowed,
                     attachments = attachments[m.key].orEmpty(),
                     onShowImages = { vm.allowImages(m.key) },
                     onAttachment = vm::openAttachment,
@@ -453,7 +458,8 @@ private fun MessageCard(
     m: EmailMessage,
     account: MailAccount?,
     initiallyExpanded: Boolean,
-    blockImages: Boolean,
+    imageMode: ImageMode,
+    imagesAllowed: Boolean,
     attachments: List<Attachment>,
     onShowImages: () -> Unit,
     onAttachment: (Attachment) -> Unit,
@@ -497,11 +503,46 @@ private fun MessageCard(
 
         Spacer(Modifier.height(10.dp))
         val html = m.bodyHtml
+        // Only judge mail other people sent us.
+        val suspicious = remember(m.key) {
+            if (m.isOutgoing) null
+            else EmailSafety.suspiciousReason(m.fromName, m.fromEmail, m.subject, m.bodyText, m.bodyHtml, m.listUnsubscribe != null)
+        }
+        val policy = when {
+            imagesAllowed || imageMode == ImageMode.ALWAYS -> ImagePolicy.ALLOW_ALL
+            imageMode == ImageMode.BLOCK || suspicious != null -> ImagePolicy.BLOCK_ALL
+            else -> ImagePolicy.BLOCK_TRACKERS
+        }
+        if (suspicious != null) {
+            DeckCard(tint = Color(0xFFF43F5E), contentPadding = 12.dp, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Warning, null, tint = Color(0xFFF43F5E))
+                    Spacer(Modifier.width(8.dp))
+                    Text("This email looks suspicious", fontWeight = FontWeight.Bold, color = Color(0xFFF43F5E))
+                }
+                Text(
+                    "$suspicious. Images are blocked. Don't click links or enter passwords unless you're sure it's real.",
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp),
+                )
+                if (html != null && policy == ImagePolicy.BLOCK_ALL && HtmlText.hasRemoteImages(html)) {
+                    PillButton("Show images anyway", onShowImages, icon = Icons.Default.Image, color = deck.textMuted, modifier = Modifier.padding(top = 8.dp))
+                }
+            }
+        }
         if (html != null) {
-            if (blockImages && HtmlText.hasRemoteImages(html)) {
+            if (suspicious == null && policy == ImagePolicy.BLOCK_ALL && HtmlText.hasRemoteImages(html)) {
                 PillButton("Remote images blocked · Show", onShowImages, icon = Icons.Default.Image, color = deck.textMuted, modifier = Modifier.padding(bottom = 8.dp))
             }
-            HtmlMessageView(html, blockRemote = blockImages)
+            if (policy == ImagePolicy.BLOCK_TRACKERS) {
+                val trackers = remember(m.key) { EmailSafety.stripTrackers(html).second }
+                if (trackers > 0) {
+                    Text(
+                        "🛡 Blocked $trackers tracking pixel${if (trackers == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelSmall, color = deck.textMuted, modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+            }
+            HtmlMessageView(html, policy)
         } else {
             Text(m.bodyText, style = MaterialTheme.typography.bodyMedium)
         }

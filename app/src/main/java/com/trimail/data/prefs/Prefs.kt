@@ -14,6 +14,7 @@ import androidx.security.crypto.MasterKey
 import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.CleanAction
+import com.trimail.domain.model.ImageMode
 import com.trimail.domain.model.SwipeAction
 import com.trimail.domain.model.ThemeMode
 import com.trimail.domain.repository.SettingsRepository
@@ -35,7 +36,7 @@ class SettingsRepositoryImpl @Inject constructor(
         val waitDays = intPreferencesKey("wait_days")
         val swipeL = stringPreferencesKey("swipe_left")
         val swipeR = stringPreferencesKey("swipe_right")
-        val blockImg = booleanPreferencesKey("block_images")
+        val imageMode = stringPreferencesKey("image_mode")
         val idle = booleanPreferencesKey("imap_idle")
         val notif = booleanPreferencesKey("notifications")
         val acOn = booleanPreferencesKey("ac_enabled")
@@ -56,7 +57,7 @@ class SettingsRepositoryImpl @Inject constructor(
             waitingOnDays = p[K.waitDays] ?: defaults.waitingOnDays,
             swipeLeft = p[K.swipeL]?.let { runCatching { SwipeAction.valueOf(it) }.getOrNull() } ?: defaults.swipeLeft,
             swipeRight = p[K.swipeR]?.let { runCatching { SwipeAction.valueOf(it) }.getOrNull() } ?: defaults.swipeRight,
-            blockRemoteImages = p[K.blockImg] ?: defaults.blockRemoteImages,
+            imageMode = p[K.imageMode]?.let { runCatching { ImageMode.valueOf(it) }.getOrNull() } ?: defaults.imageMode,
             imapIdle = p[K.idle] ?: defaults.imapIdle,
             notifications = p[K.notif] ?: defaults.notifications,
             autoClean = AutoCleanSettings(
@@ -77,7 +78,7 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun setWaitingOnDays(days: Int) { store.edit { it[K.waitDays] = days } }
     override suspend fun setSwipeLeft(action: SwipeAction) { store.edit { it[K.swipeL] = action.name } }
     override suspend fun setSwipeRight(action: SwipeAction) { store.edit { it[K.swipeR] = action.name } }
-    override suspend fun setBlockRemoteImages(block: Boolean) { store.edit { it[K.blockImg] = block } }
+    override suspend fun setImageMode(mode: ImageMode) { store.edit { it[K.imageMode] = mode.name } }
     override suspend fun setImapIdle(enabled: Boolean) { store.edit { it[K.idle] = enabled } }
     override suspend fun setNotifications(enabled: Boolean) { store.edit { it[K.notif] = enabled } }
     override suspend fun setAutoClean(settings: AutoCleanSettings) {

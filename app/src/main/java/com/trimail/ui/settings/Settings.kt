@@ -31,6 +31,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.trimail.BuildConfig
 import com.trimail.domain.model.AppSettings
+import com.trimail.domain.model.ImageMode
 import com.trimail.domain.model.SwipeAction
 import com.trimail.domain.model.ThemeMode
 import com.trimail.domain.repository.SettingsRepository
@@ -75,7 +76,11 @@ fun SettingsScreen(onBack: () -> Unit, onNavigate: (String) -> Unit, vm: Setting
             Choice("Waiting On: flag sent mail with no reply after", listOf(2, 3, 5), s.waitingOnDays, { "$it days" }) { d -> vm.set { setWaitingOnDays(d) } }
 
             Section("Privacy")
-            Toggle("Block remote images", "Stops tracking pixels. You can still show images per message.", s.blockRemoteImages) { v -> vm.set { setBlockRemoteImages(v) } }
+            Choice("Email images", ImageMode.entries, s.imageMode, { it.title }) { m -> vm.set { setImageMode(m) } }
+            Text(
+                s.imageMode.description, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp),
+            )
 
             Section("Sync & notifications")
             Toggle("Notifications", "Grouped per account with Mark read / Archive / Reply", s.notifications) { v -> vm.set { setNotifications(v) } }

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.QuestionAnswer
 import com.trimail.ui.theme.Deck
+import com.trimail.domain.classify.EmailSafety
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -368,35 +369,46 @@ fun MoveDialog(onDismiss: () -> Unit, onPick: (MoveTarget) -> Unit) {
     )
 }
 
-private class SandboxClient(var blockRemote: Boolean) : WebViewClient() {
+/** What remote content an email may load. */
+enum class ImagePolicy { ALLOW_ALL, BLOCK_TRACKERS, BLOCK_ALL }
+
+private class SandboxClient(@Volatile var policy: ImagePolicy) : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, request.url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         return true
     }
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url.toString()
         val scheme = request.url.scheme?.lowercase()
-        return if (blockRemote && (scheme == "http" || scheme == "https")) {
-            WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-        } else null
+        val remote = scheme == "http" || scheme == "https"
+        val block = when (policy) {
+            ImagePolicy.ALLOW_ALL -> false
+            ImagePolicy.BLOCK_ALL -> remote
+            ImagePolicy.BLOCK_TRACKERS -> remote && EmailSafety.isTrackerUrl(url)
+        }
+        return if (block) WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))) else null
     }
 }
 
 /**
- * Sandboxed HTML renderer: JavaScript, file and content access are disabled; links open in the
- * browser; remote loads (tracking pixels, images, CSS) are blocked unless the user allows them.
+ * Sandboxed HTML renderer: JavaScript, file and content access are disabled and links open in the
+ * browser. [policy] decides remote content: everything, everything except tracking pixels, or nothing.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun HtmlMessageView(html: String, blockRemote: Boolean, modifier: Modifier = Modifier) {
-    val doc = remember(html) {
+fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modifier) {
+    val body = remember(html, policy) {
+        if (policy == ImagePolicy.BLOCK_TRACKERS) EmailSafety.stripTrackers(html).first else html
+    }
+    val doc = remember(body) {
         """<!doctype html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>body{margin:0;padding:4px;word-wrap:break-word;overflow-wrap:anywhere;font-family:sans-serif;color:#202124;background:#fff}
         img{max-width:100%!important;height:auto!important} table{max-width:100%!important} pre{white-space:pre-wrap}</style>
-        </head><body>$html</body></html>"""
+        </head><body>$body</body></html>"""
     }
-    Surface(color = Color.White, shape = RoundedCornerShape(8.dp), modifier = modifier.fillMaxWidth()) {
+    Surface(color = Color.White, shape = RoundedCornerShape(12.dp), modifier = modifier.fillMaxWidth()) {
         AndroidView(
             modifier = Modifier.fillMaxWidth(),
             factory = { ctx ->
@@ -411,16 +423,17 @@ fun HtmlMessageView(html: String, blockRemote: Boolean, modifier: Modifier = Mod
                     settings.builtInZoomControls = true
                     settings.displayZoomControls = false
                     isVerticalScrollBarEnabled = false
-                    webViewClient = SandboxClient(blockRemote)
+                    webViewClient = SandboxClient(policy)
                 }
             },
             update = { wv ->
                 val client = wv.webViewClient as? SandboxClient
-                val tag = "${doc.hashCode()}_$blockRemote"
+                val tag = "${doc.hashCode()}_$policy"
                 if (wv.tag != tag) {
-                    client?.blockRemote = blockRemote
-                    wv.settings.blockNetworkImage = blockRemote
-                    wv.settings.blockNetworkLoads = blockRemote
+                    val blockAll = policy == ImagePolicy.BLOCK_ALL
+                    client?.policy = policy
+                    wv.settings.blockNetworkImage = blockAll
+                    wv.settings.blockNetworkLoads = blockAll
                     wv.tag = tag
                     wv.loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
                 }

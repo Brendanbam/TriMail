@@ -79,7 +79,7 @@ interface SettingsRepository {
     suspend fun setWaitingOnDays(days: Int)
     suspend fun setSwipeLeft(action: SwipeAction)
     suspend fun setSwipeRight(action: SwipeAction)
-    suspend fun setBlockRemoteImages(block: Boolean)
+    suspend fun setImageMode(mode: com.trimail.domain.model.ImageMode)
     suspend fun setImapIdle(enabled: Boolean)
     suspend fun setNotifications(enabled: Boolean)
     suspend fun setAutoClean(settings: AutoCleanSettings)

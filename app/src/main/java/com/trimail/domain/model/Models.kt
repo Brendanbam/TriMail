@@ -111,13 +111,20 @@ data class SenderRule(
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
+/** How remote images in emails are handled. */
+enum class ImageMode(val title: String, val description: String) {
+    SMART("Smart", "Show images, strip tracking pixels, block everything only on suspicious emails"),
+    ALWAYS("Always show", "Load every image, including trackers"),
+    BLOCK("Always block", "Block remote images until you tap Show images"),
+}
+
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val waitingOnDays: Int = 3,
     val swipeLeft: SwipeAction = SwipeAction.ARCHIVE,
     val swipeRight: SwipeAction = SwipeAction.TOGGLE_READ,
-    val blockRemoteImages: Boolean = true,
+    val imageMode: ImageMode = ImageMode.SMART,
     val imapIdle: Boolean = false,
     val notifications: Boolean = true,
     val autoClean: AutoCleanSettings = AutoCleanSettings(),
