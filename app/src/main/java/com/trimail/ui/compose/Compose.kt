@@ -37,9 +37,9 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatItalic
-import androidx.compose.material.icons.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.Badge
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -288,7 +288,7 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
                 if (s.sending) {
                     Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) }
                 } else {
-                    PillButton("Send", { vm.send(body.text) }, icon = Icons.Default.Send, color = accent, filled = true)
+                    PillButton("Send", { vm.send(body.text) }, icon = Icons.AutoMirrored.Filled.Send, color = accent, filled = true)
                 }
             }
         },
@@ -345,7 +345,7 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
             ) {
                 IconButton(onClick = { wrap("**") }) { Icon(Icons.Default.FormatBold, "Bold") }
                 IconButton(onClick = { wrap("*") }) { Icon(Icons.Default.FormatItalic, "Italic") }
-                IconButton(onClick = { bullet() }) { Icon(Icons.Default.FormatListBulleted, "Bullet") }
+                IconButton(onClick = { bullet() }) { Icon(Icons.AutoMirrored.Filled.FormatListBulleted, "Bullet") }
                 IconButton(onClick = { wrap("[", "](https://)") }) { Icon(Icons.Default.Link, "Link") }
             }
             OutlinedTextField(

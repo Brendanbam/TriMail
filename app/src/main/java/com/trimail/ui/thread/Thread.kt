@@ -30,16 +30,16 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DriveFileMove
-import androidx.compose.material.icons.filled.Forward
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.Reply
-import androidx.compose.material.icons.filled.ReplyAll
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.Unsubscribe
 import androidx.compose.material3.DropdownMenu
@@ -283,12 +283,12 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                         "Reply from ${account?.label ?: "account"}",
                         { onCompose("REPLY", replyTarget.key, null, null) },
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Default.Reply,
+                        icon = Icons.AutoMirrored.Filled.Reply,
                         color = accent,
                         filled = true,
                     )
-                    DeckIconButton(Icons.Default.ReplyAll, "Reply all", { onCompose("REPLY_ALL", replyTarget.key, null, null) }, tint = accent)
-                    DeckIconButton(Icons.Default.Forward, "Forward", { onCompose("FORWARD", (thread.lastOrNull() ?: head).key, null, null) }, tint = accent)
+                    DeckIconButton(Icons.AutoMirrored.Filled.ReplyAll, "Reply all", { onCompose("REPLY_ALL", replyTarget.key, null, null) }, tint = accent)
+                    DeckIconButton(Icons.AutoMirrored.Filled.Forward, "Forward", { onCompose("FORWARD", (thread.lastOrNull() ?: head).key, null, null) }, tint = accent)
                 }
             }
         },
@@ -421,7 +421,7 @@ private fun ThreadActionBar(
                 )
                 DropdownMenuItem(
                     text = { Text("Move / recategorize") },
-                    leadingIcon = { Icon(Icons.Default.DriveFileMove, null) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
                     onClick = { menu = false; onMove() },
                 )
             }

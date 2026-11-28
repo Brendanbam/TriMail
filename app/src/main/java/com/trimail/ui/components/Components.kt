@@ -16,7 +16,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.material.icons.filled.HourglassTop
-import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.QuestionAnswer
 import com.trimail.ui.theme.Deck
@@ -37,7 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.PushPin
@@ -113,7 +113,7 @@ private fun SwipeAction.icon(): ImageVector = when (this) {
     SwipeAction.DELETE -> Icons.Default.Delete
     SwipeAction.TOGGLE_READ -> Icons.Default.MarkEmailRead
     SwipeAction.SNOOZE -> Icons.Default.Snooze
-    SwipeAction.MOVE -> Icons.Default.DriveFileMove
+    SwipeAction.MOVE -> Icons.AutoMirrored.Filled.DriveFileMove
     SwipeAction.NONE -> Icons.Default.Archive
 }
 
@@ -273,7 +273,7 @@ fun CategoryChip(c: Category) {
 
 @Composable
 fun LabelChip(text: String) {
-    StatusPill(text, MaterialTheme.colorScheme.tertiary, Icons.Default.Label)
+    StatusPill(text, MaterialTheme.colorScheme.tertiary, Icons.AutoMirrored.Filled.Label)
 }
 
 @Composable

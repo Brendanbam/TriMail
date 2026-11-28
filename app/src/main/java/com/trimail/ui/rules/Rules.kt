@@ -13,7 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.PlaylistAddCheck
+import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
@@ -84,7 +84,7 @@ fun RulesScreen(onBack: () -> Unit, vm: RulesViewModel = hiltViewModel()) {
             TopAppBar(
                 title = { Text("Sender & domain rules") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-                actions = { IconButton(onClick = { vm.applyNow() }) { Icon(Icons.Default.PlaylistAddCheck, "Apply to existing mail") } },
+                actions = { IconButton(onClick = { vm.applyNow() }) { Icon(Icons.AutoMirrored.Filled.PlaylistAddCheck, "Apply to existing mail") } },
             )
         },
         floatingActionButton = {

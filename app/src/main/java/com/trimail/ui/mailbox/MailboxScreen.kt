@@ -54,9 +54,9 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QuestionAnswer
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Rule
+import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.ViewColumn
@@ -132,7 +132,7 @@ private val radar = listOf(
 )
 
 private fun Mailbox.icon(): ImageVector = when (this) {
-    Mailbox.SENT -> Icons.Default.Send
+    Mailbox.SENT -> Icons.AutoMirrored.Filled.Send
     Mailbox.ARCHIVE -> Icons.Default.Archive
     Mailbox.TRASH -> Icons.Default.Delete
     else -> radar.firstOrNull { it.box == this }?.icon ?: Icons.Default.Inbox
@@ -323,7 +323,7 @@ private fun CommandBar(
                     )
                 }
                 HorizontalDivider()
-                DropdownMenuItem(text = { Text("Sender rules") }, leadingIcon = { Icon(Icons.Default.Rule, null) }, onClick = { menu = false; onNavigate("rules") })
+                DropdownMenuItem(text = { Text("Sender rules") }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Rule, null) }, onClick = { menu = false; onNavigate("rules") })
                 DropdownMenuItem(
                     text = { Text(if (needsReauth) "Accounts — reconnect needed" else "Accounts") },
                     leadingIcon = { Icon(Icons.Default.ManageAccounts, null) },
