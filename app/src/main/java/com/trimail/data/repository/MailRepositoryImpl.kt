@@ -1,0 +1,408 @@
+package com.trimail.data.repository
+
+import android.content.Context
+import androidx.room.withTransaction
+import com.trimail.data.local.AccountEntity
+import com.trimail.data.local.AttachmentEntity
+import com.trimail.data.local.MessageEntity
+import com.trimail.data.local.TriMailDatabase
+import com.trimail.data.local.toDomain
+import com.trimail.data.remote.Addresses
+import com.trimail.data.remote.MailProvider
+import com.trimail.data.remote.RawMail
+import com.trimail.data.remote.gmail.GmailProvider
+import com.trimail.data.remote.yahoo.YahooImapProvider
+import com.trimail.domain.classify.ActionDetector
+import com.trimail.domain.classify.AutoCleaner
+import com.trimail.domain.model.AutoCleanSettings
+import com.trimail.domain.model.CleanAction
+import com.trimail.domain.model.CleanPlan
+import com.trimail.domain.model.RuleMatch
+import com.trimail.domain.model.SenderStat
+import com.trimail.data.local.toEntity
+import com.trimail.domain.classify.ClassifierInput
+import com.trimail.domain.classify.PackageBillExtractor
+import com.trimail.domain.classify.RulesEngine
+import com.trimail.domain.classify.SmartCategorizer
+import com.trimail.domain.classify.UnsubscribeParser
+import com.trimail.domain.model.AccountType
+import com.trimail.domain.model.Attachment
+import com.trimail.domain.model.Category
+import com.trimail.domain.model.Draft
+import com.trimail.domain.model.EmailMessage
+import com.trimail.domain.model.Folder
+import com.trimail.domain.model.Mailbox
+import com.trimail.domain.model.MoveTarget
+import com.trimail.domain.model.ReauthRequiredException
+import com.trimail.domain.model.RuleAction
+import com.trimail.domain.model.SenderRule
+import com.trimail.domain.model.SyncSummary
+import com.trimail.domain.model.UnsubscribeOutcome
+import com.trimail.domain.repository.MailRepository
+import com.trimail.domain.repository.SettingsRepository
+import com.trimail.domain.util.HtmlText
+import com.trimail.sync.SyncScheduler
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class MailRepositoryImpl @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val db: TriMailDatabase,
+    private val gmail: GmailProvider,
+    private val yahoo: YahooImapProvider,
+    private val settings: SettingsRepository,
+    private val scheduler: SyncScheduler,
+    private val http: OkHttpClient,
+) : MailRepository {
+
+    private val messages = db.messageDao()
+    private val attachments = db.attachmentDao()
+    private val accounts = db.accountDao()
+    private val rules = db.ruleDao()
+
+    private fun provider(a: AccountEntity): MailProvider =
+        if (a.type == AccountType.GMAIL.name) gmail else yahoo
+
+    private fun Flow<List<MessageEntity>>.domain() = map { list -> list.map { it.toDomain() } }
+
+    private val dayMs = 24L * 60 * 60 * 1000
+
+    // ------------------------------------------------------------------ observe
+
+    override fun observeMailbox(box: Mailbox, accountId: String?, category: Category?): Flow<List<EmailMessage>> = when (box) {
+        Mailbox.INBOX -> messages.observeFolder(Folder.INBOX.name, accountId, category?.name).domain()
+        Mailbox.SENT -> messages.observeFolder(Folder.SENT.name, accountId, null).domain()
+        Mailbox.ARCHIVE -> messages.observeFolder(Folder.ARCHIVE.name, accountId, category?.name).domain()
+        Mailbox.TRASH -> messages.observeFolder(Folder.TRASH.name, accountId, null).domain()
+        Mailbox.SNOOZED -> messages.observeSnoozed(accountId).domain()
+        Mailbox.PINNED -> messages.observePinned(accountId).domain()
+        Mailbox.NEEDS_REPLY -> messages.observeNeedsReply(accountId, System.currentTimeMillis() - 30 * dayMs).domain()
+        Mailbox.WAITING_ON -> settings.settings.flatMapLatest { s ->
+            val now = System.currentTimeMillis()
+            messages.observeWaitingOn(accountId, now - s.waitingOnDays * dayMs, now - 45 * dayMs)
+        }.domain()
+    }
+
+    override fun search(query: String, accountId: String?): Flow<List<EmailMessage>> {
+        // Prefix-match every term: "amaz ord" -> amaz* ord*
+        val fts = query.trim().split(Regex("\\s+"))
+            .map { it.replace(Regex("[^\\p{L}\\p{N}@._-]"), "") }
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { "$it*" }
+        return messages.search(fts.ifBlank { "\"\"" }, accountId).domain()
+    }
+
+    override fun observeThread(threadKey: String) = messages.observeThread(threadKey).domain()
+    override fun observeMessage(key: String) = messages.observeByKey(key).map { it?.toDomain() }
+    override fun observeThreadAttachments(threadKey: String): Flow<List<Attachment>> =
+        attachments.observeForThread(threadKey).map { l -> l.map { it.toDomain() } }
+
+    override fun observeUnreadCounts(): Flow<Map<String, Int>> =
+        messages.observeUnreadCounts().map { l -> l.associate { it.accountId to it.count } }
+
+    override fun observeMailboxCounts(): Flow<Map<Mailbox, Int>> = combine(
+        observeMailbox(Mailbox.NEEDS_REPLY, null, null),
+        observeMailbox(Mailbox.WAITING_ON, null, null),
+        observeMailbox(Mailbox.SNOOZED, null, null),
+    ) { a, b, c -> mapOf(Mailbox.NEEDS_REPLY to a.size, Mailbox.WAITING_ON to b.size, Mailbox.SNOOZED to c.size) }
+
+    override fun observePackages() = messages.observePackages().domain()
+    override fun observeBills() = messages.observeBills().domain()
+    override suspend fun getMessage(key: String) = messages.getByKey(key)?.toDomain()
+
+    // ------------------------------------------------------------------ sync
+
+    override suspend fun syncAll(): SyncSummary {
+        val ruleList = rules.enabled().map { it.toDomain() }
+        val errors = mutableListOf<String>()
+        for (account in accounts.getAll()) {
+            try {
+                syncOne(account, ruleList)
+            } catch (e: ReauthRequiredException) {
+                accounts.setStatus(account.id, true, e.message)
+                errors += "${account.label}: sign-in needed"
+            } catch (e: Exception) {
+                accounts.setStatus(account.id, false, e.message?.take(200))
+                errors += "${account.label}: ${e.message?.take(120) ?: e.javaClass.simpleName}"
+            }
+        }
+        val pending = messages.pendingNotifications()
+        if (pending.isNotEmpty()) messages.markNotified(pending.map { it.msgKey })
+        return SyncSummary(pending.map { it.toDomain() }, errors)
+    }
+
+    private suspend fun syncOne(account: AccountEntity, ruleList: List<SenderRule>) {
+        val p = provider(account)
+        val result = p.sync(account)
+        val remoteArchive = mutableListOf<MessageEntity>()
+        val remoteRead = mutableListOf<MessageEntity>()
+
+        db.withTransaction {
+            for (raw in result.messages) {
+                var entity = classify(raw).copy(notified = result.initial)
+                val (ruled, archive, read) = applyRules(entity, ruleList)
+                entity = ruled
+                val isNew = messages.upsertMerging(entity)
+                attachments.insertIfMissing(raw.key, raw.attachments.map {
+                    AttachmentEntity(messageKey = raw.key, filename = it.filename, mimeType = it.mimeType, size = it.size, remotePartId = it.remotePartId)
+                })
+                if (isNew && !result.initial) {
+                    if (archive) remoteArchive += entity
+                    if (read) remoteRead += entity
+                }
+            }
+            if (result.deletedRemoteIds.isNotEmpty()) messages.deleteByRemoteIds(account.id, result.deletedRemoteIds)
+            result.readStates.forEach { (rid, read) -> messages.setReadByRemoteId(account.id, rid, read) }
+            val present = result.inboxPresent
+            val since = result.inboxWindowSince
+            if (present != null && since != null) {
+                val gone = messages.yahooInboxRemoteIdsSince(account.id, since).filter { it !in present }
+                if (gone.isNotEmpty()) messages.archiveByRemoteIds(account.id, gone)
+            }
+            accounts.upsert(
+                result.updatedAccount.copy(needsReauth = false, lastError = null, lastSyncMillis = System.currentTimeMillis())
+            )
+        }
+        // Rule side-effects that must reach the server.
+        remoteRead.forEach { runCatching { p.setRead(account, it, true) } }
+        remoteArchive.forEach { m ->
+            runCatching { p.archive(account, m) }.getOrNull()?.let { newId -> messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, newId) }
+        }
+    }
+
+    /** Runs the on-device categorizer + extractors and builds the cached row. */
+    private fun classify(raw: RawMail): MessageEntity {
+        val text = raw.bodyText.ifBlank { raw.bodyHtml?.let { HtmlText.toPlain(it) }.orEmpty() }
+        val tracking = if (raw.isOutgoing) emptyList() else PackageBillExtractor.tracking(raw.subject, text)
+        val category = if (raw.isOutgoing) Category.PRIMARY else SmartCategorizer.classify(
+            ClassifierInput(
+                fromEmail = raw.fromEmail, fromName = raw.fromName, subject = raw.subject, body = text,
+                hasListUnsubscribe = raw.listUnsubscribe != null, isBulk = raw.isBulk,
+                providerHint = raw.providerHint, hasTrackingNumber = tracking.isNotEmpty(),
+            )
+        )
+        val needsReply = !raw.isOutgoing && ActionDetector.needsReply(raw.subject, text, raw.fromEmail, category, raw.isBulk || raw.listUnsubscribe != null)
+        val isBill = category == Category.BILLS
+        return MessageEntity(
+            msgKey = raw.key, accountId = raw.accountId, remoteId = raw.remoteId, remoteThreadId = raw.remoteThreadId,
+            threadKey = raw.threadKey, folder = raw.folder.name, fromName = raw.fromName, fromEmail = raw.fromEmail,
+            toList = raw.to.joinToString(", "), ccList = raw.cc.joinToString(", "), subject = raw.subject,
+            snippet = HtmlText.snippet(ActionDetector.latestContent(text).ifBlank { text }),
+            bodyText = text, bodyHtml = raw.bodyHtml, dateMillis = raw.dateMillis, isRead = raw.isRead,
+            isStarred = raw.isStarred, isOutgoing = raw.isOutgoing, hasAttachments = raw.attachments.isNotEmpty(),
+            attachmentNames = raw.attachments.joinToString(" ") { it.filename }, category = category.name,
+            needsReply = needsReply, isBulk = raw.isBulk, listUnsubscribe = raw.listUnsubscribe,
+            listUnsubscribePost = raw.listUnsubscribePost, messageIdHeader = raw.messageId, inReplyTo = raw.inReplyTo,
+            referencesHeader = raw.references,
+            tracking = PackageBillExtractor.encodeTracking(tracking),
+            billDueDate = if (isBill) PackageBillExtractor.dueDate(raw.subject, text) else null,
+            billAmount = if (isBill) PackageBillExtractor.amount(raw.subject, text) else null,
+        )
+    }
+
+    /** Returns (updated entity, needs remote archive, needs remote mark-read). */
+    private fun applyRules(m: MessageEntity, ruleList: List<SenderRule>): Triple<MessageEntity, Boolean, Boolean> {
+        if (m.isOutgoing) return Triple(m, false, false)
+        var e = m
+        var archive = false
+        var read = false
+        for (r in ruleList.filter { RulesEngine.matches(it, m.fromEmail) }) {
+            when (r.action) {
+                RuleAction.LABEL -> r.label?.takeIf { it.isNotBlank() }?.let { lbl ->
+                    e = e.copy(labels = (e.labels.split(',') + lbl).map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","))
+                }
+                RuleAction.ARCHIVE -> if (e.folder == Folder.INBOX.name) { e = e.copy(folder = Folder.ARCHIVE.name); archive = true }
+                RuleAction.MUTE -> { e = e.copy(muted = true, isRead = true, notified = true, needsReply = false); read = true }
+                RuleAction.PIN -> e = e.copy(pinned = true)
+            }
+        }
+        return Triple(e, archive, read)
+    }
+
+    override suspend fun applyRulesToExisting(): Int {
+        val ruleList = rules.enabled().map { it.toDomain() }
+        if (ruleList.isEmpty()) return 0
+        var changed = 0
+        val all = messages.recentIncoming()
+        val accountMap = accounts.getAll().associateBy { it.id }
+        for (m in all) {
+            val (e, archive, read) = applyRules(m, ruleList)
+            if (e != m) {
+                messages.update(e)
+                changed++
+                val acct = accountMap[m.accountId] ?: continue
+                if (read && !m.isRead) runCatching { provider(acct).setRead(acct, m, true) }
+                if (archive) runCatching { provider(acct).archive(acct, m) }.getOrNull()?.let {
+                    messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, it)
+                }
+            }
+        }
+        return changed
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    private suspend fun withAccount(key: String, block: suspend (AccountEntity, MessageEntity, MailProvider) -> Unit) {
+        val m = messages.getByKey(key) ?: return
+        val a = accounts.get(m.accountId) ?: return
+        block(a, m, provider(a))
+    }
+
+    override suspend fun setRead(key: String, read: Boolean) = withAccount(key) { a, m, p ->
+        if (m.isRead == read) return@withAccount
+        messages.setRead(key, read)
+        runCatching { p.setRead(a, m, read) }
+    }
+
+    override suspend fun archive(key: String) = withAccount(key) { a, m, p ->
+        messages.setFolder(key, Folder.ARCHIVE.name)
+        messages.setSnooze(key, null)
+        runCatching { p.archive(a, m) }.getOrNull()?.let { messages.setFolderAndRemote(key, Folder.ARCHIVE.name, it) }
+    }
+
+    override suspend fun trash(key: String) = withAccount(key) { a, m, p ->
+        messages.setFolder(key, Folder.TRASH.name)
+        messages.setSnooze(key, null)
+        runCatching { p.trash(a, m) }.getOrNull()?.let { messages.setFolderAndRemote(key, Folder.TRASH.name, it) }
+    }
+
+    override suspend fun move(key: String, target: MoveTarget) = when (target) {
+        is MoveTarget.ToCategory -> messages.setCategory(key, target.category.name)
+        MoveTarget.ToArchive -> archive(key)
+        MoveTarget.ToTrash -> trash(key)
+    }
+
+    override suspend fun snooze(key: String, until: Long) {
+        messages.setSnooze(key, until)
+        scheduler.scheduleSnooze(key, until)
+    }
+
+    override suspend fun unsnooze(key: String) {
+        messages.setSnooze(key, null)
+        messages.setRead(key, false)
+        scheduler.cancelSnooze(key)
+    }
+
+    override suspend fun setPinned(key: String, pinned: Boolean) = messages.setPinned(key, pinned)
+    override suspend fun dismissFollowUp(key: String) = messages.dismissFollowUp(key)
+
+    override suspend fun unsubscribe(key: String): UnsubscribeOutcome {
+        val m = messages.getByKey(key) ?: return UnsubscribeOutcome.Failed("Message not found")
+        val opts = UnsubscribeParser.parse(m.listUnsubscribe, m.listUnsubscribePost)
+            ?: return UnsubscribeOutcome.Failed("This sender didn't include an unsubscribe link")
+        if (opts.oneClick && opts.url != null) {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    http.newCall(
+                        Request.Builder().url(opts.url).post(FormBody.Builder().add("List-Unsubscribe", "One-Click").build()).build()
+                    ).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+            }
+            if (ok) return UnsubscribeOutcome.Done("Unsubscribed (one-click)")
+        }
+        if (opts.mailto != null) {
+            return runCatching {
+                send(
+                    Draft(
+                        fromAccountId = m.accountId, to = listOf(opts.mailto), cc = emptyList(), bcc = emptyList(),
+                        subject = opts.mailtoSubject ?: "unsubscribe", bodyText = "unsubscribe", bodyHtml = "unsubscribe",
+                    )
+                )
+                UnsubscribeOutcome.Done("Unsubscribe email sent to ${opts.mailto}")
+            }.getOrElse { UnsubscribeOutcome.Failed(it.message ?: "Couldn't send unsubscribe email") }
+        }
+        return opts.url?.let { UnsubscribeOutcome.OpenUrl(it) } ?: UnsubscribeOutcome.Failed("No usable unsubscribe method")
+    }
+
+    override suspend fun send(draft: Draft) {
+        val account = accounts.get(draft.fromAccountId) ?: error("Pick an account to send from")
+        val original = draft.inReplyToKey?.let { messages.getByKey(it) }
+        val sent = provider(account).send(account, draft, original)
+        messages.upsertMerging(classify(sent).copy(notified = true))
+    }
+
+    override suspend fun quickReply(key: String, text: String) {
+        val m = messages.getByKey(key) ?: return
+        val to = Addresses.parse(m.fromEmail).map { it.email }.ifEmpty { listOf(m.fromEmail) }
+        val subject = if (m.subject.startsWith("re:", ignoreCase = true)) m.subject else "Re: ${m.subject}"
+        send(
+            Draft(
+                fromAccountId = m.accountId, to = to, cc = emptyList(), bcc = emptyList(), subject = subject,
+                bodyText = text, bodyHtml = HtmlText.escape(text).replace("\n", "<br>"), inReplyToKey = key,
+            )
+        )
+        messages.setRead(key, true)
+    }
+
+    // ------------------------------------------------------------------ auto-clean
+
+    override suspend fun planAutoClean(settings: AutoCleanSettings): CleanPlan {
+        val minDays = AutoCleaner.minDays(settings) ?: return CleanPlan(emptyList())
+        val now = System.currentTimeMillis()
+        val candidates = messages.cleanCandidates(now - minDays * dayMs).map { it.toDomain() }
+        return AutoCleaner.plan(candidates, settings, now)
+    }
+
+    override suspend fun executeAutoClean(plan: CleanPlan): Int {
+        if (plan.items.isEmpty()) return 0
+        val accountMap = accounts.getAll().associateBy { it.id }
+        var done = 0
+        plan.items.groupBy { it.accountId to it.action }.forEach { (group, items) ->
+            val (accountId, action) = group
+            val account = accountMap[accountId] ?: return@forEach
+            val trash = action == CleanAction.TRASH
+            val folder = if (trash) Folder.TRASH.name else Folder.ARCHIVE.name
+            val entities = items.map { it.key }.chunked(500).flatMap { messages.getByKeys(it) }
+            // Local first so the inbox updates instantly, then push to the server in bulk.
+            db.withTransaction { entities.forEach { messages.setFolder(it.msgKey, folder) } }
+            done += entities.size
+            runCatching { provider(account).cleanMany(account, entities, trash) }
+                .onSuccess { moved -> moved.forEach { (key, rid) -> if (rid != null) messages.setFolderAndRemote(key, folder, rid) } }
+                .onFailure { accounts.setStatus(account.id, account.needsReauth, "Auto-clean: ${it.message?.take(120)}") }
+        }
+        return done
+    }
+
+    override fun observeNeverOpenedSenders(): Flow<List<SenderStat>> =
+        messages.observeNeverOpenedSenders(System.currentTimeMillis() - 90 * dayMs).map { rows ->
+            rows.map { SenderStat(it.fromEmail, it.fromName.orEmpty(), it.total, it.unread, it.unsubKey) }
+        }
+
+    override suspend fun autoArchiveSender(email: String): Int {
+        val existing = rules.enabled().map { it.toDomain() }
+            .any { it.match == RuleMatch.SENDER && it.action == RuleAction.ARCHIVE && it.pattern.equals(email, true) }
+        if (!existing) rules.upsert(SenderRule(match = RuleMatch.SENDER, pattern = email, action = RuleAction.ARCHIVE).toEntity())
+        val inbox = messages.inboxFromSender(email)
+        return executeAutoClean(CleanPlan(inbox.map {
+            com.trimail.domain.model.CleanItem(it.msgKey, it.accountId, Category.valueOf(it.category), CleanAction.ARCHIVE)
+        }))
+    }
+
+    override suspend fun downloadAttachment(attachmentId: Long): File {
+        val att = attachments.get(attachmentId) ?: error("Attachment not found")
+        att.localPath?.let { File(it) }?.takeIf { it.exists() }?.let { return it }
+        val m = messages.getByKey(att.messageKey) ?: error("Message not found")
+        val a = accounts.get(m.accountId) ?: error("Account not found")
+        val bytes = provider(a).downloadAttachment(a, m, att)
+        return withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "attachments").apply { mkdirs() }
+            val safe = att.filename.replace(Regex("[^\\w.\\- ]"), "_").ifBlank { "attachment" }
+            val file = File(dir, "${att.id}_$safe")
+            file.writeBytes(bytes)
+            attachments.setLocalPath(att.id, file.absolutePath)
+            file
+        }
+    }
+}

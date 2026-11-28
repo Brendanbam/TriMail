@@ -1,0 +1,283 @@
+package com.trimail.ui.clean
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.trimail.domain.model.AppSettings
+import com.trimail.domain.model.AutoCleanSettings
+import com.trimail.domain.model.Category
+import com.trimail.domain.model.CleanAction
+import com.trimail.domain.model.CleanPlan
+import com.trimail.domain.model.SenderStat
+import com.trimail.domain.model.UnsubscribeOutcome
+import com.trimail.domain.repository.MailRepository
+import com.trimail.domain.repository.SettingsRepository
+import com.trimail.sync.SyncCoordinator
+import com.trimail.ui.components.CategoryChip
+import com.trimail.ui.components.relativeTime
+import com.trimail.ui.theme.color
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+@HiltViewModel
+class AutoCleanViewModel @Inject constructor(
+    private val repo: MailRepository,
+    private val settingsRepo: SettingsRepository,
+    private val coordinator: SyncCoordinator,
+) : ViewModel() {
+
+    val settings = settingsRepo.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val senders = repo.observeNeverOpenedSenders().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val preview = MutableStateFlow(CleanPlan(emptyList()))
+    val working = MutableStateFlow(false)
+    val handledSenders = MutableStateFlow(setOf<String>())
+
+    private val _msg = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val messages = _msg.asSharedFlow()
+
+    init {
+        // Re-preview whenever the policy changes.
+        viewModelScope.launch {
+            settingsRepo.settings.map { it.autoClean.copy(enabled = true) }.distinctUntilChanged().collectLatest { refreshPreview(it) }
+        }
+    }
+
+    private suspend fun refreshPreview(s: AutoCleanSettings = settings.value.autoClean) {
+        preview.value = runCatching { repo.planAutoClean(s) }.getOrDefault(CleanPlan(emptyList()))
+    }
+
+    fun update(block: (AutoCleanSettings) -> AutoCleanSettings) = viewModelScope.launch {
+        settingsRepo.setAutoClean(block(settings.value.autoClean))
+    }
+
+    fun cleanNow() = viewModelScope.launch {
+        working.value = true
+        val n = runCatching { coordinator.cleanNow() }.getOrElse { _msg.tryEmit(it.message ?: "Clean failed"); -1 }
+        working.value = false
+        if (n >= 0) _msg.tryEmit(if (n == 0) "Inbox already tidy ✨" else "Tidied $n message${if (n == 1) "" else "s"}")
+        refreshPreview()
+    }
+
+    fun unsubscribe(s: SenderStat) = viewModelScope.launch {
+        val key = s.unsubscribeKey ?: return@launch
+        when (val r = repo.unsubscribe(key)) {
+            is UnsubscribeOutcome.Done -> { handledSenders.value += s.email; _msg.tryEmit(r.how) }
+            is UnsubscribeOutcome.Failed -> _msg.tryEmit(r.reason)
+            is UnsubscribeOutcome.OpenUrl -> _msg.tryEmit("open:" + r.url)
+        }
+    }
+
+    fun autoArchive(s: SenderStat) = viewModelScope.launch {
+        val n = runCatching { repo.autoArchiveSender(s.email) }.getOrDefault(0)
+        handledSenders.value += s.email
+        _msg.tryEmit("Future mail from ${s.name.ifBlank { s.email }} will skip the inbox" + if (n > 0) " · archived $n" else "")
+        refreshPreview()
+    }
+}
+
+@Composable
+fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()) {
+    val all by vm.settings.collectAsState()
+    val s = all.autoClean
+    val plan by vm.preview.collectAsState()
+    val senders by vm.senders.collectAsState()
+    val handled by vm.handledSenders.collectAsState()
+    val working by vm.working.collectAsState()
+    val snackbar = remember { SnackbarHostState() }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var confirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(vm) {
+        vm.messages.collect { m ->
+            if (m.startsWith("open:")) runCatching {
+                ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(m.removePrefix("open:"))))
+            } else snackbar.showSnackbar(m)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Auto-Clean") },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { padding ->
+        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp)) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.CleaningServices, null)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Clean automatically every day", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (all.lastAutoClean > 0) "Last ran ${relativeTime(all.lastAutoClean)}" else "Runs after a background sync, once a day",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Switch(checked = s.enabled, onCheckedChange = { on -> vm.update { it.copy(enabled = on) } })
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+
+            item {
+                Text("What gets tidied", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                DaysChoice(Category.NEWSLETTERS, "Newsletters & promos older than", listOf(3, 7, 14, 30), s.promoDays, allowNever = true) { d -> vm.update { it.copy(promoDays = d) } }
+                DaysChoice(Category.RECEIPTS, "Receipts & orders older than", listOf(14, 30, 60, 90), s.receiptDays, allowNever = true) { d -> vm.update { it.copy(receiptDays = d) } }
+                DaysChoice(Category.BILLS, "Bills & subscriptions older than", listOf(60, 90, 180), s.billDays, allowNever = true) { d -> vm.update { it.copy(billDays = d) } }
+
+                Text("Promos go to", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CleanAction.entries.forEach { a ->
+                        FilterChip(selected = s.promoAction == a, onClick = { vm.update { it.copy(promoAction = a) } }, label = { Text(a.title) })
+                    }
+                }
+                ListItem(
+                    headlineContent = { Text("Only clean mail I've opened") },
+                    supportingContent = { Text("Unread mail stays put until you've seen it") },
+                    trailingContent = { Switch(checked = s.onlyRead, onCheckedChange = { v -> vm.update { it.copy(onlyRead = v) } }) },
+                )
+                Text(
+                    "Never touched: Primary mail, anything pinned, starred, snoozed, labelled by a rule, or waiting on your reply. " +
+                        "Receipts with a tracking number are kept for at least 14 days. Receipts and bills are only ever archived.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(
+                            if (plan.size == 0) "Your inbox is already tidy ✨" else "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        if (plan.size > 0) {
+                            Spacer(Modifier.height(8.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                plan.byCategory.forEach { (c, n) ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CategoryChip(c); Text(" $n", color = c.color())
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Button(onClick = { confirm = true }, enabled = !working, modifier = Modifier.fillMaxWidth()) {
+                                if (working) CircularProgressIndicator(Modifier.padding(end = 8.dp).height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                                Text("Clean now")
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("Senders you never open", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    "Bulk senders from the last 90 days where you've left at least half their mail unopened.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (senders.isEmpty()) Text("None yet — nice.", modifier = Modifier.padding(vertical = 12.dp))
+            }
+
+            items(senders.filter { it.email !in handled }, key = { it.email }) { st ->
+                Column(Modifier.padding(vertical = 8.dp)) {
+                    Text(st.name.ifBlank { st.email }, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${st.email} · ${st.total} emails, ${st.unread} unopened",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (st.unsubscribeKey != null) OutlinedButton(onClick = { vm.unsubscribe(st) }) { Text("Unsubscribe") }
+                        TextButton(onClick = { vm.autoArchive(st) }) { Text("Always archive") }
+                    }
+                }
+                HorizontalDivider()
+            }
+        }
+    }
+
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Clean ${plan.size} messages?") },
+            text = {
+                Text(
+                    if (s.promoAction == CleanAction.TRASH) "Promos go to Trash; receipts and bills are archived. This also happens in Gmail and Yahoo."
+                    else "Everything is archived — still searchable and still in Gmail / Yahoo, just out of your inbox."
+                )
+            },
+            confirmButton = { TextButton(onClick = { confirm = false; vm.cleanNow() }) { Text("Clean") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun DaysChoice(category: Category, title: String, options: List<Int>, selected: Int, allowNever: Boolean, onPick: (Int) -> Unit) {
+    Column(Modifier.padding(top = 10.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyMedium, color = category.color())
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEach { d -> FilterChip(selected = selected == d, onClick = { onPick(d) }, label = { Text("$d days") }) }
+            if (allowNever) FilterChip(selected = selected == 0, onClick = { onPick(0) }, label = { Text("Never") })
+        }
+    }
+}

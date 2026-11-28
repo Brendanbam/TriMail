@@ -1,0 +1,358 @@
+package com.trimail.data.remote.gmail
+
+import android.accounts.Account
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import com.trimail.data.local.AccountEntity
+import com.trimail.data.local.AttachmentEntity
+import com.trimail.data.local.MessageEntity
+import com.trimail.data.remote.Addresses
+import com.trimail.data.remote.Keys
+import com.trimail.data.remote.MailProvider
+import com.trimail.data.remote.MimeComposer
+import com.trimail.data.remote.RawAttachment
+import com.trimail.data.remote.RawMail
+import com.trimail.data.remote.SyncResult
+import com.trimail.domain.model.Draft
+import com.trimail.domain.model.Folder
+import com.trimail.domain.model.ReauthRequiredException
+import com.trimail.domain.util.HtmlText
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import java.util.Properties
+import javax.inject.Inject
+import javax.inject.Singleton
+import javax.mail.Session
+
+class GmailHttpException(val code: Int, body: String) : Exception("Gmail API $code: ${body.take(300)}")
+
+/** OAuth 2.0 via Google Identity Services AuthorizationClient — tokens are per Google account on device. */
+@Singleton
+class GmailAuth @Inject constructor(@ApplicationContext private val context: Context) {
+
+    companion object {
+        val SCOPES = listOf(
+            "https://www.googleapis.com/auth/gmail.modify",
+            "https://www.googleapis.com/auth/gmail.send",
+            "https://www.googleapis.com/auth/gmail.readonly",
+        )
+    }
+
+    private val client get() = Identity.getAuthorizationClient(context)
+
+    suspend fun authorize(email: String): AuthorizationResult {
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(SCOPES.map { Scope(it) })
+            .setAccount(Account(email, "com.google"))
+            .build()
+        return client.authorize(request).await()
+    }
+
+    fun resultFromIntent(data: Intent?): AuthorizationResult = client.getAuthorizationResultFromIntent(data ?: Intent())
+
+    /** Silent token for background work; throws [ReauthRequiredException] if the user must consent again. */
+    suspend fun accessToken(email: String): String {
+        val result = try {
+            authorize(email)
+        } catch (e: com.google.android.gms.common.api.ApiException) {
+            if (e.statusCode == com.google.android.gms.common.api.CommonStatusCodes.SIGN_IN_REQUIRED) throw ReauthRequiredException(email, e)
+            throw java.io.IOException("Google authorization failed (${e.statusCode})", e)
+        }
+        val pending: PendingIntent? = result.pendingIntent
+        if (result.hasResolution() && pending != null) throw ReauthRequiredException(email)
+        return result.accessToken ?: throw ReauthRequiredException(email)
+    }
+
+    suspend fun clearToken(token: String) = withContext(Dispatchers.IO) {
+        runCatching { GoogleAuthUtil.clearToken(context, token) }
+    }
+}
+
+@Singleton
+class GmailApi @Inject constructor(private val http: OkHttpClient, private val json: Json) {
+    private val base = "https://gmail.googleapis.com/gmail/v1/users/me"
+
+    suspend fun get(token: String, path: String, params: List<Pair<String, String>> = emptyList()): JsonObject =
+        withContext(Dispatchers.IO) {
+            val url = (base + path).toHttpUrl().newBuilder().apply {
+                params.forEach { (k, v) -> addQueryParameter(k, v) }
+            }.build()
+            execute(Request.Builder().url(url).header("Authorization", "Bearer $token").build())
+        }
+
+    suspend fun post(token: String, path: String, body: JsonObject = JsonObject(emptyMap())): JsonObject =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder().url(base + path)
+                .header("Authorization", "Bearer $token")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            execute(req)
+        }
+
+    private fun execute(req: Request): JsonObject = http.newCall(req).execute().use { r ->
+        val s = r.body?.string().orEmpty()
+        if (!r.isSuccessful) throw GmailHttpException(r.code, s)
+        if (s.isBlank()) JsonObject(emptyMap()) else json.parseToJsonElement(s).jsonObject
+    }
+}
+
+private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
+private fun JsonObject.arr(k: String): JsonArray = (this[k] as? JsonArray) ?: JsonArray(emptyList())
+private fun JsonObject.obj(k: String): JsonObject? = this[k] as? JsonObject
+
+@Singleton
+class GmailProvider @Inject constructor(
+    private val api: GmailApi,
+    private val auth: GmailAuth,
+) : MailProvider {
+
+    private val initialInbox = 120
+    private val initialSent = 60
+
+    private suspend fun <T> withToken(account: AccountEntity, block: suspend (String) -> T): T {
+        val token = auth.accessToken(account.email)
+        return try {
+            block(token)
+        } catch (e: GmailHttpException) {
+            if (e.code != 401) throw e
+            auth.clearToken(token)
+            block(auth.accessToken(account.email))
+        }
+    }
+
+    override suspend fun sync(account: AccountEntity): SyncResult = withToken(account) { token ->
+        val history = account.gmailHistoryId
+        if (history == null) fullSync(token, account) else try {
+            incrementalSync(token, account, history)
+        } catch (e: GmailHttpException) {
+            if (e.code == 404) fullSync(token, account) else throw e
+        }
+    }
+
+    private suspend fun fullSync(token: String, account: AccountEntity): SyncResult {
+        val profile = api.get(token, "/profile")
+        val historyId = profile.str("historyId")
+        val ids = (listIds(token, "INBOX", initialInbox) + listIds(token, "SENT", initialSent)).distinct()
+        val msgs = fetchAll(token, account, ids)
+        return SyncResult(msgs, account.copy(gmailHistoryId = historyId), initial = true)
+    }
+
+    private suspend fun incrementalSync(token: String, account: AccountEntity, startHistoryId: String): SyncResult {
+        val toFetch = LinkedHashSet<String>()
+        val deleted = LinkedHashSet<String>()
+        var pageToken: String? = null
+        var latest = startHistoryId
+        do {
+            val params = mutableListOf("startHistoryId" to startHistoryId, "maxResults" to "500")
+            pageToken?.let { params += "pageToken" to it }
+            val resp = api.get(token, "/history", params)
+            resp.str("historyId")?.let { latest = it }
+            for (h in resp.arr("history")) {
+                val ho = h.jsonObject
+                ho.arr("messagesAdded").forEach { it.jsonObject.obj("message")?.str("id")?.let(toFetch::add) }
+                ho.arr("labelsAdded").forEach { it.jsonObject.obj("message")?.str("id")?.let(toFetch::add) }
+                ho.arr("labelsRemoved").forEach { it.jsonObject.obj("message")?.str("id")?.let(toFetch::add) }
+                ho.arr("messagesDeleted").forEach { it.jsonObject.obj("message")?.str("id")?.let(deleted::add) }
+            }
+            pageToken = resp.str("nextPageToken")
+        } while (pageToken != null)
+        toFetch.removeAll(deleted)
+        val msgs = fetchAll(token, account, toFetch.toList())
+        return SyncResult(msgs, account.copy(gmailHistoryId = latest), initial = false, deletedRemoteIds = deleted.toList())
+    }
+
+    private suspend fun listIds(token: String, label: String, max: Int): List<String> {
+        val resp = api.get(token, "/messages", listOf("labelIds" to label, "maxResults" to max.toString()))
+        return resp.arr("messages").mapNotNull { it.jsonObject.str("id") }
+    }
+
+    private suspend fun fetchAll(token: String, account: AccountEntity, ids: List<String>): List<RawMail> = coroutineScope {
+        ids.chunked(10).flatMap { chunk ->
+            chunk.map { id ->
+                async {
+                    try {
+                        parse(account, api.get(token, "/messages/$id", listOf("format" to "full")))
+                    } catch (e: GmailHttpException) {
+                        if (e.code == 404) null else throw e
+                    }
+                }
+            }.awaitAll().filterNotNull()
+        }
+    }
+
+    private fun decode(data: String?): ByteArray =
+        if (data.isNullOrEmpty()) ByteArray(0) else Base64.getUrlDecoder().decode(data.replace("=", ""))
+
+    private fun parse(account: AccountEntity, m: JsonObject): RawMail? {
+        val id = m.str("id") ?: return null
+        val labels = m.arr("labelIds").map { it.jsonPrimitive.content }
+        if ("DRAFT" in labels || "CHAT" in labels) return null
+        val threadId = m.str("threadId") ?: id
+        val payload = m.obj("payload") ?: JsonObject(emptyMap())
+        val headers = HashMap<String, String>()
+        payload.arr("headers").forEach { h ->
+            val ho = h.jsonObject
+            val name = ho.str("name")?.lowercase() ?: return@forEach
+            if (name !in headers) headers[name] = ho.str("value").orEmpty()
+        }
+
+        var text: String? = null
+        var html: String? = null
+        val attachments = mutableListOf<RawAttachment>()
+        fun walk(part: JsonObject) {
+            val mime = part.str("mimeType").orEmpty().lowercase()
+            val body = part.obj("body")
+            val filename = part.str("filename").orEmpty()
+            val attId = body?.str("attachmentId")
+            when {
+                mime.startsWith("multipart/") -> part.arr("parts").forEach { walk(it.jsonObject) }
+                filename.isNotEmpty() && attId != null -> attachments += RawAttachment(
+                    filename, mime.ifBlank { "application/octet-stream" },
+                    body?.str("size")?.toLongOrNull() ?: 0L, attId,
+                )
+                mime == "text/plain" && text == null -> text = String(decode(body?.str("data")), Charsets.UTF_8)
+                mime == "text/html" && html == null -> html = String(decode(body?.str("data")), Charsets.UTF_8)
+            }
+        }
+        walk(payload)
+
+        val from = Addresses.parse(headers["from"]).firstOrNull() ?: Addresses.Addr("", "")
+        val folder = when {
+            "TRASH" in labels -> Folder.TRASH
+            "INBOX" in labels -> Folder.INBOX
+            "SENT" in labels -> Folder.SENT
+            else -> Folder.ARCHIVE
+        }
+        val outgoing = "SENT" in labels || from.email.equals(account.email, ignoreCase = true)
+        val bodyText = text ?: html?.let { HtmlText.toPlain(it) } ?: m.str("snippet").orEmpty()
+        return RawMail(
+            key = Keys.gmailMessage(account.id, id),
+            accountId = account.id,
+            remoteId = id,
+            remoteThreadId = threadId,
+            threadKey = Keys.gmailThread(account.id, threadId),
+            folder = folder,
+            fromName = from.name,
+            fromEmail = from.email,
+            to = Addresses.parse(headers["to"]).map(Addresses::format),
+            cc = Addresses.parse(headers["cc"]).map(Addresses::format),
+            subject = headers["subject"].orEmpty(),
+            bodyText = bodyText,
+            bodyHtml = html,
+            dateMillis = m.str("internalDate")?.toLongOrNull() ?: System.currentTimeMillis(),
+            isRead = "UNREAD" !in labels,
+            isStarred = "STARRED" in labels,
+            isOutgoing = outgoing,
+            attachments = attachments,
+            listUnsubscribe = headers["list-unsubscribe"],
+            listUnsubscribePost = headers["list-unsubscribe-post"],
+            messageId = headers["message-id"],
+            inReplyTo = headers["in-reply-to"],
+            references = headers["references"],
+            isBulk = headers["precedence"]?.lowercase()?.let { it == "bulk" || it == "list" } == true ||
+                headers.containsKey("list-id"),
+            providerHint = labels.firstOrNull { it.startsWith("CATEGORY_") },
+        )
+    }
+
+    private suspend fun modify(account: AccountEntity, id: String, addLabels: List<String>, removeLabels: List<String>) {
+        withToken(account) { token ->
+            api.post(token, "/messages/$id/modify", buildJsonObject {
+                putJsonArray("addLabelIds") { addLabels.forEach { label -> add(JsonPrimitive(label)) } }
+                putJsonArray("removeLabelIds") { removeLabels.forEach { label -> add(JsonPrimitive(label)) } }
+            })
+        }
+    }
+
+    override suspend fun setRead(account: AccountEntity, msg: MessageEntity, read: Boolean) =
+        if (read) modify(account, msg.remoteId, emptyList(), listOf("UNREAD"))
+        else modify(account, msg.remoteId, listOf("UNREAD"), emptyList())
+
+    override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? {
+        modify(account, msg.remoteId, emptyList(), listOf("INBOX"))
+        return null
+    }
+
+    override suspend fun trash(account: AccountEntity, msg: MessageEntity): String? {
+        withToken(account) { token -> api.post(token, "/messages/${msg.remoteId}/trash") }
+        return null
+    }
+
+    override suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail {
+        val built = MimeComposer.build(Session.getInstance(Properties()), account.email, account.displayName, draft, original)
+        val raw = ByteArrayOutputStream().also { built.message.writeTo(it) }.toByteArray()
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
+        val threadId = if (draft.isForward) null else original?.takeIf { it.accountId == account.id }?.remoteThreadId
+        val resp = withToken(account) { token ->
+            api.post(token, "/messages/send", buildJsonObject {
+                put("raw", encoded)
+                threadId?.let { put("threadId", it) }
+            })
+        }
+        val id = resp.str("id") ?: error("Gmail send returned no id")
+        val tid = resp.str("threadId") ?: id
+        return RawMail(
+            key = Keys.gmailMessage(account.id, id), accountId = account.id, remoteId = id,
+            remoteThreadId = tid, threadKey = Keys.gmailThread(account.id, tid), folder = Folder.SENT,
+            fromName = account.displayName, fromEmail = account.email, to = draft.to, cc = draft.cc,
+            subject = draft.subject, bodyText = draft.bodyText, bodyHtml = draft.bodyHtml,
+            dateMillis = System.currentTimeMillis(), isRead = true, isStarred = false, isOutgoing = true,
+            attachments = emptyList(), listUnsubscribe = null, listUnsubscribePost = null,
+            messageId = built.messageId, inReplyTo = built.inReplyTo, references = built.references,
+            isBulk = false, providerHint = null,
+        )
+    }
+
+    override suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray =
+        withToken(account) { token ->
+            val resp = api.get(token, "/messages/${msg.remoteId}/attachments/${att.remotePartId}")
+            decode(resp.str("data"))
+        }
+
+    override suspend fun cleanMany(account: AccountEntity, msgs: List<MessageEntity>, trash: Boolean): Map<String, String?> {
+        // messages.batchModify accepts up to 1000 ids per call.
+        msgs.chunked(500).forEach { chunk ->
+            withToken(account) { token ->
+                api.post(token, "/messages/batchModify", buildJsonObject {
+                    putJsonArray("ids") { chunk.forEach { m -> add(JsonPrimitive(m.remoteId)) } }
+                    putJsonArray("removeLabelIds") { add(JsonPrimitive("INBOX")) }
+                    if (trash) putJsonArray("addLabelIds") { add(JsonPrimitive("TRASH")) }
+                })
+            }
+        }
+        return emptyMap()
+    }
+
+    /** Used during account setup: confirms the token works and returns the canonical address. */
+    suspend fun profileEmail(token: String): String =
+        api.get(token, "/profile").str("emailAddress") ?: error("No email in Gmail profile")
+}

@@ -1,0 +1,110 @@
+package com.trimail.ui.mailbox
+
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.trimail.domain.model.AppSettings
+import com.trimail.domain.model.Category
+import com.trimail.domain.model.EmailMessage
+import com.trimail.domain.model.Mailbox
+import com.trimail.domain.model.MoveTarget
+import com.trimail.domain.model.SwipeAction
+import com.trimail.domain.model.UnsubscribeOutcome
+import com.trimail.domain.repository.AccountRepository
+import com.trimail.domain.repository.MailRepository
+import com.trimail.domain.repository.SettingsRepository
+import com.trimail.sync.SyncCoordinator
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+/** What the UI should prompt for after a swipe (snooze picker / move picker). */
+sealed interface PendingPrompt {
+    data class Snooze(val key: String) : PendingPrompt
+    data class Move(val key: String) : PendingPrompt
+}
+
+@HiltViewModel
+class MailboxViewModel @Inject constructor(
+    savedState: SavedStateHandle,
+    private val repo: MailRepository,
+    accountRepo: AccountRepository,
+    settingsRepo: SettingsRepository,
+    private val coordinator: SyncCoordinator,
+) : ViewModel() {
+
+    val box: Mailbox = runCatching { Mailbox.valueOf(savedState.get<String>("box") ?: "INBOX") }.getOrDefault(Mailbox.INBOX)
+
+    val accountFilter = MutableStateFlow<String?>(null)
+    val category = MutableStateFlow<Category?>(if (box == Mailbox.INBOX) Category.PRIMARY else null)
+    val query = MutableStateFlow("")
+    val refreshing = MutableStateFlow(false)
+    val prompt = MutableStateFlow<PendingPrompt?>(null)
+    val selectedKey = MutableStateFlow<String?>(null)
+
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val events = _events.asSharedFlow()
+
+    val accounts = accountRepo.observeAccounts().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val settings = settingsRepo.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val unread = repo.observeUnreadCounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    val counts = repo.observeMailboxCounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val messages = combine(accountFilter, category, query.debounce(200)) { a, c, q -> Triple(a, c, q) }
+        .flatMapLatest { (a, c, q) ->
+            if (q.isNotBlank()) repo.search(q, a) else repo.observeMailbox(box, a, c)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    init {
+        if (box == Mailbox.INBOX) refresh(silent = true)
+    }
+
+    fun refresh(silent: Boolean = false) {
+        viewModelScope.launch {
+            if (!silent) refreshing.value = true
+            val errors = runCatching { coordinator.run() }.getOrElse { listOf(it.message ?: "Sync failed") }
+            refreshing.value = false
+            if (!silent) errors.firstOrNull()?.let { _events.tryEmit(it) }
+        }
+    }
+
+    fun onSwipe(m: EmailMessage, action: SwipeAction) {
+        when (action) {
+            SwipeAction.ARCHIVE -> launch("Archived") { repo.archive(m.key) }
+            SwipeAction.DELETE -> launch("Moved to Trash") { repo.trash(m.key) }
+            SwipeAction.TOGGLE_READ -> launch(null) { repo.setRead(m.key, !m.isRead) }
+            SwipeAction.SNOOZE -> prompt.value = PendingPrompt.Snooze(m.key)
+            SwipeAction.MOVE -> prompt.value = PendingPrompt.Move(m.key)
+            SwipeAction.NONE -> Unit
+        }
+    }
+
+    fun snooze(key: String, until: Long) { prompt.value = null; launch("Snoozed") { repo.snooze(key, until) } }
+    fun move(key: String, target: MoveTarget) { prompt.value = null; launch("Moved") { repo.move(key, target) } }
+    fun unsnooze(key: String) = launch("Back in inbox") { repo.unsnooze(key) }
+    fun dismissFollowUp(key: String) = launch("Marked done") { repo.dismissFollowUp(key) }
+    fun unsubscribe(key: String) = viewModelScope.launch {
+        when (val r = repo.unsubscribe(key)) {
+            is UnsubscribeOutcome.Done -> _events.tryEmit(r.how)
+            is UnsubscribeOutcome.Failed -> _events.tryEmit(r.reason)
+            is UnsubscribeOutcome.OpenUrl -> _events.tryEmit("open:" + r.url)
+        }
+    }
+
+    private fun launch(done: String?, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            runCatching { block() }
+                .onSuccess { done?.let { _events.tryEmit(it) } }
+                .onFailure { _events.tryEmit(it.message ?: "Something went wrong") }
+        }
+    }
+}

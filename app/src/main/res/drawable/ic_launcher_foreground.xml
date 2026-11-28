@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- envelope -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M30,38h48a4,4 0,0 1,4 4v26a4,4 0,0 1,-4 4H30a4,4 0,0 1,-4 -4V42a4,4 0,0 1,4 -4z"/>
+    <path android:fillColor="#FF3558C8"
+        android:pathData="M30,42l24,15l24,-15v3l-24,15l-24,-15z"/>
+    <!-- three account dots -->
+    <path android:fillColor="#FF8AB4F8" android:pathData="M44,78m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0"/>
+    <path android:fillColor="#FFF28B82" android:pathData="M54,78m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0"/>
+    <path android:fillColor="#FFD7AEFB" android:pathData="M64,78m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0"/>
+</vector>

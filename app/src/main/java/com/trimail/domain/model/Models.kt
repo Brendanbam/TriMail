@@ -1,0 +1,187 @@
+package com.trimail.domain.model
+
+enum class AccountType { GMAIL, YAHOO }
+
+data class MailAccount(
+    val id: String,
+    val type: AccountType,
+    val email: String,
+    val displayName: String,
+    /** Short label shown in badges: "Gmail 1", "Gmail 2", "Yahoo". */
+    val label: String,
+    val colorIndex: Int,
+    val needsReauth: Boolean,
+    val lastSyncMillis: Long,
+    val lastError: String?,
+)
+
+enum class Category(val title: String, val short: String) {
+    PRIMARY("Primary / Important", "Primary"),
+    RECEIPTS("Receipts & Orders", "Receipts"),
+    BILLS("Bills & Subscriptions", "Bills"),
+    NEWSLETTERS("Newsletters & Promos", "Promos"),
+}
+
+enum class Folder { INBOX, SENT, ARCHIVE, TRASH }
+
+enum class Mailbox(val title: String) {
+    INBOX("Unified Inbox"),
+    NEEDS_REPLY("Needs Reply"),
+    WAITING_ON("Waiting On"),
+    SNOOZED("Snoozed"),
+    PINNED("Pinned"),
+    SENT("Sent"),
+    ARCHIVE("Archive"),
+    TRASH("Trash"),
+}
+
+data class TrackingInfo(val carrier: String, val number: String, val url: String)
+
+data class Attachment(
+    val id: Long,
+    val messageKey: String,
+    val filename: String,
+    val mimeType: String,
+    val size: Long,
+    val localPath: String?,
+)
+
+/** Unified message model shared by Gmail and Yahoo. */
+data class EmailMessage(
+    val key: String,
+    val accountId: String,
+    val threadKey: String,
+    val folder: Folder,
+    val fromName: String,
+    val fromEmail: String,
+    val to: List<String>,
+    val cc: List<String>,
+    val subject: String,
+    val snippet: String,
+    val bodyText: String,
+    val bodyHtml: String?,
+    val dateMillis: Long,
+    val isRead: Boolean,
+    val isStarred: Boolean,
+    val isOutgoing: Boolean,
+    val hasAttachments: Boolean,
+    val category: Category,
+    val needsReply: Boolean,
+    val listUnsubscribe: String?,
+    val listUnsubscribePost: String?,
+    val messageIdHeader: String?,
+    val references: String?,
+    val snoozedUntil: Long?,
+    val pinned: Boolean,
+    val muted: Boolean,
+    val labels: List<String>,
+    val tracking: List<TrackingInfo>,
+    val billDueDate: String?,
+    val billAmount: String?,
+) {
+    val displayFrom: String get() = fromName.ifBlank { fromEmail }
+}
+
+enum class SwipeAction(val title: String) {
+    NONE("None"),
+    ARCHIVE("Archive"),
+    DELETE("Delete"),
+    TOGGLE_READ("Mark read / unread"),
+    SNOOZE("Snooze"),
+    MOVE("Move"),
+}
+
+enum class RuleMatch(val title: String) { SENDER("Sender address"), DOMAIN("Sender domain") }
+
+enum class RuleAction(val title: String) {
+    LABEL("Auto-label"),
+    ARCHIVE("Auto-archive"),
+    MUTE("Mute (no notifications, mark read)"),
+    PIN("Pin to top"),
+}
+
+data class SenderRule(
+    val id: Long = 0,
+    val match: RuleMatch,
+    val pattern: String,
+    val action: RuleAction,
+    val label: String? = null,
+    val enabled: Boolean = true,
+)
+
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+data class AppSettings(
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = true,
+    val waitingOnDays: Int = 3,
+    val swipeLeft: SwipeAction = SwipeAction.ARCHIVE,
+    val swipeRight: SwipeAction = SwipeAction.TOGGLE_READ,
+    val blockRemoteImages: Boolean = true,
+    val imapIdle: Boolean = false,
+    val notifications: Boolean = true,
+    val autoClean: AutoCleanSettings = AutoCleanSettings(),
+    val lastAutoClean: Long = 0,
+)
+
+enum class CleanAction(val title: String) { ARCHIVE("Archive"), TRASH("Move to Trash") }
+
+/** Auto-Clean policy. A day value of 0 means "never clean this bucket". */
+data class AutoCleanSettings(
+    val enabled: Boolean = false,
+    val promoDays: Int = 7,
+    val receiptDays: Int = 30,
+    val billDays: Int = 0,
+    val onlyRead: Boolean = true,
+    val promoAction: CleanAction = CleanAction.ARCHIVE,
+)
+
+data class CleanItem(val key: String, val accountId: String, val category: Category, val action: CleanAction)
+
+data class CleanPlan(val items: List<CleanItem>) {
+    val size: Int get() = items.size
+    val byCategory: Map<Category, Int> get() = items.groupingBy { it.category }.eachCount()
+}
+
+/** A bulk sender and how often you actually open their mail. */
+data class SenderStat(
+    val email: String,
+    val name: String,
+    val total: Int,
+    val unread: Int,
+    val unsubscribeKey: String?,
+)
+
+class OutgoingAttachment(val name: String, val mimeType: String, val bytes: ByteArray)
+
+data class Draft(
+    val fromAccountId: String,
+    val to: List<String>,
+    val cc: List<String>,
+    val bcc: List<String>,
+    val subject: String,
+    val bodyText: String,
+    val bodyHtml: String,
+    val attachments: List<OutgoingAttachment> = emptyList(),
+    /** Key of the message being replied to / forwarded (for threading headers). */
+    val inReplyToKey: String? = null,
+    val isForward: Boolean = false,
+)
+
+sealed interface UnsubscribeOutcome {
+    data class Done(val how: String) : UnsubscribeOutcome
+    data class OpenUrl(val url: String) : UnsubscribeOutcome
+    data class Failed(val reason: String) : UnsubscribeOutcome
+}
+
+/** Where a message can be "moved" to from the swipe / menu action. */
+sealed interface MoveTarget {
+    data class ToCategory(val category: Category) : MoveTarget
+    data object ToArchive : MoveTarget
+    data object ToTrash : MoveTarget
+}
+
+data class SyncSummary(val newMessages: List<EmailMessage>, val errors: List<String>)
+
+class ReauthRequiredException(val email: String, cause: Throwable? = null) :
+    Exception("Sign-in for $email expired — reconnect it in Accounts", cause)
