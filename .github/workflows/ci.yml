@@ -22,4 +22,5 @@ jobs:
           exit ${PIPESTATUS[0]}
       - name: Show Kotlin errors
         if: failure()
-        run: grep -E "^e: " build.log | head -80 || true
+        run: |
+          grep -E '^e: ' build.log | head -80 || true
