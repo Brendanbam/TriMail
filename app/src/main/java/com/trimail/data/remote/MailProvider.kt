@@ -62,10 +62,21 @@ data class SyncResult(
     val backfill: List<RawMail> = emptyList(),
     /** True when this result (re)starts older-mail download progress, e.g. first sync or a Yahoo UID reset. */
     val resetBackfill: Boolean = false,
+    /** Folder changes made elsewhere to messages we already have (applied locally, no re-download). */
+    val folderMoves: Map<String, FolderMove> = emptyMap(),
+    /** Set when the server cut the sync short; what was downloaded is kept and the rest follows next sync. */
+    val incomplete: String? = null,
 )
 
+enum class FolderMove { TO_INBOX, ARCHIVE_IF_INBOX, TO_TRASH }
+
+/** Answers "which of these remote ids do we already have?" so providers skip re-downloading them. */
+fun interface KnownIds {
+    suspend fun of(remoteIds: List<String>): Set<String>
+}
+
 interface MailProvider {
-    suspend fun sync(account: AccountEntity): SyncResult
+    suspend fun sync(account: AccountEntity, known: KnownIds = KnownIds { emptySet() }): SyncResult
     suspend fun setRead(account: AccountEntity, msg: MessageEntity, read: Boolean)
     /** Returns the message's new remote id if the server assigned one (IMAP MOVE). */
     suspend fun archive(account: AccountEntity, msg: MessageEntity): String?

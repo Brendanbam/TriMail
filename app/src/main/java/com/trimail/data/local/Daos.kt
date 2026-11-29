@@ -350,6 +350,12 @@ abstract class MessageDao {
     @Query("UPDATE messages SET folder = 'ARCHIVE' WHERE accountId = :accountId AND remoteId IN (:remoteIds)")
     abstract suspend fun archiveByRemoteIds(accountId: String, remoteIds: List<String>)
 
+    @Query("SELECT remoteId FROM messages WHERE accountId = :accountId AND remoteId IN (:remoteIds)")
+    abstract suspend fun existingRemoteIds(accountId: String, remoteIds: List<String>): List<String>
+
+    @Query("UPDATE messages SET folder = :folder WHERE accountId = :accountId AND remoteId = :remoteId AND (:onlyFrom IS NULL OR folder = :onlyFrom)")
+    abstract suspend fun moveByRemoteId(accountId: String, remoteId: String, folder: String, onlyFrom: String?)
+
     @Query("UPDATE messages SET snoozedUntil = :until WHERE msgKey = :key")
     abstract suspend fun setSnooze(key: String, until: Long?)
 

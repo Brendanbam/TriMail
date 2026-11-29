@@ -190,7 +190,9 @@ class MailRepositoryImpl @Inject constructor(
 
     private suspend fun syncOne(account: AccountEntity, ruleList: List<SenderRule>) {
         val p = provider(account)
-        val result = p.sync(account)
+        val result = p.sync(account) { ids ->
+            ids.chunked(500).flatMapTo(HashSet()) { messages.existingRemoteIds(account.id, it) }
+        }
         val remoteArchive = mutableListOf<MessageEntity>()
         val remoteRead = mutableListOf<MessageEntity>()
 
@@ -205,6 +207,13 @@ class MailRepositoryImpl @Inject constructor(
             // Chunked: SQLite caps how many values one IN (...) may hold.
             result.deletedRemoteIds.chunked(500).forEach { messages.deleteByRemoteIds(account.id, it) }
             result.readStates.forEach { (rid, read) -> messages.setReadByRemoteId(account.id, rid, read) }
+            result.folderMoves.forEach { (rid, move) ->
+                when (move) {
+                    com.trimail.data.remote.FolderMove.TO_INBOX -> messages.moveByRemoteId(account.id, rid, Folder.INBOX.name, null)
+                    com.trimail.data.remote.FolderMove.ARCHIVE_IF_INBOX -> messages.moveByRemoteId(account.id, rid, Folder.ARCHIVE.name, Folder.INBOX.name)
+                    com.trimail.data.remote.FolderMove.TO_TRASH -> messages.moveByRemoteId(account.id, rid, Folder.TRASH.name, null)
+                }
+            }
             val present = result.inboxPresent
             val since = result.inboxWindowSince
             if (present != null && since != null) {
@@ -221,6 +230,8 @@ class MailRepositoryImpl @Inject constructor(
         // Rule side-effects that must reach the server (queued for retry if they fail).
         remoteRead.forEach { remote(account, it, A_READ) }
         remoteArchive.forEach { remote(account, it, A_ARCHIVE) }
+        // Partial sync: everything downloaded so far is saved; report why the rest is pending.
+        result.incomplete?.let { throw java.io.IOException(it) }
     }
 
     override suspend fun backfillAll(): Int {

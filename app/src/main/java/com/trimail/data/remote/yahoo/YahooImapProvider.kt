@@ -111,7 +111,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
     // ------------------------------------------------------------------ sync
 
-    override suspend fun sync(account: AccountEntity): SyncResult = withContext(Dispatchers.IO) {
+    override suspend fun sync(account: AccountEntity, known: com.trimail.data.remote.KnownIds): SyncResult = withContext(Dispatchers.IO) {
         withStore(account) { store ->
             val initial = account.yahooInboxLastUid == 0L
             val inbox = store.getFolder(INBOX) as IMAPFolder

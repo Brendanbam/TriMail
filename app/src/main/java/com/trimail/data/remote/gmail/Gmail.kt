@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -118,6 +119,21 @@ class GmailAuth @Inject constructor(@ApplicationContext private val context: Con
 class GmailApi @Inject constructor(private val http: OkHttpClient, private val json: Json) {
     private val base = "https://gmail.googleapis.com/gmail/v1/users/me"
 
+    /** Spaces every Gmail request (all accounts, sync + background) to stay well under Google's per-minute quota. */
+    private val gate = kotlinx.coroutines.sync.Mutex()
+    private var nextSlot = 0L
+    private suspend fun pace() {
+        val wait = gate.withLock {
+            val now = System.currentTimeMillis()
+            val slot = maxOf(now, nextSlot)
+            nextSlot = slot + MIN_GAP_MS
+            slot - now
+        }
+        if (wait > 0) delay(wait)
+    }
+
+    private companion object { const val MIN_GAP_MS = 110L }
+
     suspend fun get(token: String, path: String, params: List<Pair<String, String>> = emptyList()): JsonObject {
         val url = (base + path).toHttpUrl().newBuilder().apply {
             params.forEach { (k, v) -> addQueryParameter(k, v) }
@@ -138,6 +154,7 @@ class GmailApi @Inject constructor(private val http: OkHttpClient, private val j
         var wait = 1_000L
         repeat(6) { attempt ->
             try {
+                pace()
                 return withContext(Dispatchers.IO) {
                     http.newCall(req).execute().use { r ->
                         val s = r.body?.string().orEmpty()
@@ -184,12 +201,12 @@ class GmailProvider @Inject constructor(
         }
     }
 
-    override suspend fun sync(account: AccountEntity): SyncResult = withToken(account) { token ->
+    override suspend fun sync(account: AccountEntity, known: com.trimail.data.remote.KnownIds): SyncResult = withToken(account) { token ->
         val history = account.gmailHistoryId
-        if (history == null) fullSync(token, account) else try {
-            incrementalSync(token, account, history)
+        if (history == null) fullSync(token, account, known) else try {
+            incrementalSync(token, account, history, known)
         } catch (e: GmailHttpException) {
-            if (e.code == 404) fullSync(token, account) else throw e
+            if (e.code == 404) fullSync(token, account, known) else throw e
         }
     }
 
@@ -224,12 +241,20 @@ class GmailProvider @Inject constructor(
         return resp.arr("messages").mapNotNull { it.jsonObject.str("id") } to resp.str("nextPageToken")
     }
 
-    private suspend fun fullSync(token: String, account: AccountEntity): SyncResult {
+    private suspend fun fullSync(token: String, account: AccountEntity, known: com.trimail.data.remote.KnownIds): SyncResult {
         val profile = api.get(token, "/profile")
         val historyId = profile.str("historyId")
         val (inboxIds, nextInbox) = listPage(token, "INBOX", initialInbox, null)
         val ids = (inboxIds + listIds(token, "SENT", initialSent)).distinct()
-        val msgs = fetchAll(token, account, ids)
+        val have = known.of(ids)
+        val (msgs, complete) = fetchSome(token, account, ids.filter { it !in have })
+        if (!complete) {
+            // Keep what we got; stay in "first sync" mode so the next sync finishes the job (skipping saved ones).
+            return SyncResult(
+                msgs, account, initial = true,
+                incomplete = "Gmail asked TriMail to slow down — first download is ${msgs.size + have.size} of ${ids.size}, finishing on the next sync",
+            )
+        }
         return SyncResult(
             msgs,
             account.copy(gmailHistoryId = historyId, gmailBackfillToken = nextInbox, backfillCount = 0, backfillDone = nextInbox == null),
@@ -238,9 +263,17 @@ class GmailProvider @Inject constructor(
         )
     }
 
-    private suspend fun incrementalSync(token: String, account: AccountEntity, startHistoryId: String): SyncResult {
-        val toFetch = LinkedHashSet<String>()
+    /**
+     * Applies Gmail's change log. Label changes (read/unread, archive, trash, spam) are applied locally
+     * from the log itself; only genuinely new messages are downloaded. Re-downloading every relabelled
+     * message is what used to blow through Gmail's quota after a big archive.
+     */
+    private suspend fun incrementalSync(token: String, account: AccountEntity, startHistoryId: String, known: com.trimail.data.remote.KnownIds): SyncResult {
+        val added = LinkedHashSet<String>()      // new messages (or moved back into view) -> download if we don't have them
+        val refetch = LinkedHashSet<String>()    // restored from trash/spam: download to learn where they went
         val deleted = LinkedHashSet<String>()
+        val moves = HashMap<String, com.trimail.data.remote.FolderMove>()
+        val reads = HashMap<String, Boolean>()
         var pageToken: String? = null
         var latest = startHistoryId
         do {
@@ -250,19 +283,45 @@ class GmailProvider @Inject constructor(
             resp.str("historyId")?.let { latest = it }
             for (h in resp.arr("history")) {
                 val ho = h.jsonObject
-                ho.arr("messagesAdded").forEach { it.jsonObject.obj("message")?.str("id")?.let(toFetch::add) }
-                ho.arr("labelsAdded").forEach { it.jsonObject.obj("message")?.str("id")?.let(toFetch::add) }
-                ho.arr("labelsRemoved").forEach { it.jsonObject.obj("message")?.str("id")?.let(toFetch::add) }
+                ho.arr("messagesAdded").forEach { it.jsonObject.obj("message")?.str("id")?.let(added::add) }
                 ho.arr("messagesDeleted").forEach { it.jsonObject.obj("message")?.str("id")?.let(deleted::add) }
+                ho.arr("labelsAdded").forEach { rec ->
+                    val id = rec.jsonObject.obj("message")?.str("id") ?: return@forEach
+                    for (l in rec.jsonObject.arr("labelIds").map { it.jsonPrimitive.content }) when (l) {
+                        "UNREAD" -> reads[id] = false
+                        "INBOX" -> { moves[id] = com.trimail.data.remote.FolderMove.TO_INBOX; added += id }
+                        "TRASH" -> moves[id] = com.trimail.data.remote.FolderMove.TO_TRASH
+                        "SPAM" -> deleted += id
+                    }
+                }
+                ho.arr("labelsRemoved").forEach { rec ->
+                    val id = rec.jsonObject.obj("message")?.str("id") ?: return@forEach
+                    for (l in rec.jsonObject.arr("labelIds").map { it.jsonPrimitive.content }) when (l) {
+                        "UNREAD" -> reads[id] = true
+                        "INBOX" -> moves[id] = com.trimail.data.remote.FolderMove.ARCHIVE_IF_INBOX
+                        "TRASH", "SPAM" -> { deleted -= id; refetch += id }
+                    }
+                }
             }
             pageToken = resp.str("nextPageToken")
         } while (pageToken != null)
-        toFetch.removeAll(deleted)
-        val msgs = fetchAll(token, account, toFetch.toList())
-        // Anything not kept was moved to spam, became a draft, or no longer exists: remove it from TriMail too.
+
+        val have = known.of((added + refetch).toList())
+        val toFetch = (added.filter { it !in have } + refetch).distinct().filter { it !in deleted }
+        val (msgs, complete) = fetchSome(token, account, toFetch)
+        // Fetched but not kept = now spam/draft, or already gone: remove locally too.
         val kept = msgs.mapTo(HashSet()) { it.remoteId }
-        val dropped = toFetch.filter { it !in kept }
-        return SyncResult(msgs, account.copy(gmailHistoryId = latest), initial = false, deletedRemoteIds = deleted.toList() + dropped)
+        val dropped = if (complete) toFetch.filter { it !in kept } else emptyList()
+        return SyncResult(
+            msgs,
+            // Cut short by Gmail: keep the old position so the rest is picked up next time (already-saved ones are skipped).
+            account.copy(gmailHistoryId = if (complete) latest else startHistoryId),
+            initial = false,
+            deletedRemoteIds = deleted.toList() + dropped,
+            readStates = reads.filterKeys { it !in deleted },
+            folderMoves = moves.filterKeys { it !in deleted && it !in kept },
+            incomplete = if (complete) null else "Gmail asked TriMail to slow down — got ${msgs.size} of ${toFetch.size} new emails, the rest come on the next sync",
+        )
     }
 
     private suspend fun listIds(token: String, label: String, max: Int): List<String> {
@@ -270,9 +329,25 @@ class GmailProvider @Inject constructor(
         return resp.arr("messages").mapNotNull { it.jsonObject.str("id") }
     }
 
+    /**
+     * Downloads messages newest-first; if Gmail still says "slow down" after retries, stops and returns
+     * what it has (complete = false) instead of throwing everything away.
+     */
+    private suspend fun fetchSome(token: String, account: AccountEntity, ids: List<String>): Pair<List<RawMail>, Boolean> {
+        val out = ArrayList<RawMail>()
+        for (chunk in ids.sortedByDescending { it.toBigIntegerOrNull(16) ?: java.math.BigInteger.ZERO }.chunked(20)) {
+            try {
+                out += fetchAll(token, account, chunk)
+            } catch (e: GmailHttpException) {
+                if (e.isRateLimit) return out to false
+                throw e
+            }
+        }
+        return out to true
+    }
+
     private suspend fun fetchAll(token: String, account: AccountEntity, ids: List<String>): List<RawMail> = coroutineScope {
         ids.chunked(4).flatMap { chunk ->
-            delay(250)
             chunk.map { id ->
                 async {
                     try {
@@ -425,7 +500,6 @@ class GmailProvider @Inject constructor(
             // Trash uses the documented messages.trash call, paced to stay under Gmail's rate limit.
             withToken(account) { token ->
                 msgs.chunked(4).forEach { chunk ->
-                    delay(250)
                     coroutineScope { chunk.map { m -> async { api.post(token, "/messages/${m.remoteId}/trash") } }.awaitAll() }
                 }
             }
