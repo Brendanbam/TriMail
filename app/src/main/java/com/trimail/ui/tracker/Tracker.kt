@@ -2,6 +2,7 @@ package com.trimail.ui.tracker
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.material.icons.filled.Refresh
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -81,12 +82,47 @@ import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 
 @HiltViewModel
-class TrackerViewModel @Inject constructor(private val repo: MailRepository, accounts: AccountRepository) : ViewModel() {
-    /** One entry per tracking number, built from every email that mentions it. */
-    val packages = repo.observePackages()
-        .map { ShipmentStatus.group(it) }
+class TrackerViewModel @Inject constructor(
+    private val repo: MailRepository,
+    accounts: AccountRepository,
+    private val live: com.trimail.data.prefs.LiveTrackStore,
+) : ViewModel() {
+    /** One entry per tracking number, built from every email that mentions it plus the carrier's own page. */
+    val packages = kotlinx.coroutines.flow.combine(repo.observePackages(), live.state) { msgs, checks ->
+        ShipmentStatus.group(msgs, live = checks)
+    }
         .flowOn(kotlinx.coroutines.Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Packages to look up on the carrier sites this visit (built once, or again on "Re-check"). */
+    val checkQueue = kotlinx.coroutines.flow.MutableStateFlow<List<TrackedPackage>>(emptyList())
+    val checking = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    private var queued = false
+
+    fun onPackages(list: List<TrackedPackage>) {
+        if (queued || list.isEmpty()) return
+        queued = true
+        checkQueue.value = pickForCheck(list, force = false)
+    }
+
+    fun recheck() { checkQueue.value = pickForCheck(packages.value, force = true) }
+
+    private fun pickForCheck(list: List<TrackedPackage>, force: Boolean): List<TrackedPackage> {
+        val now = System.currentTimeMillis()
+        val day = 24L * 60 * 60 * 1000
+        return list.filter { p ->
+            val confirmedDelivered = p.status == PackageStatus.DELIVERED && !p.assumed
+            val recent = p.checkedAt != null && now - p.checkedAt < 3 * 60 * 60 * 1000
+            !confirmedDelivered && now - p.latest.dateMillis < 120 * day && (force || !recent)
+        }.sortedWith(compareBy<TrackedPackage> { it.settled }.thenByDescending { it.latest.dateMillis })
+            .filter { it.carrier != "Amazon" } // needs your Amazon sign-in; "Track live" still works
+            .take(30)
+    }
+
+    fun record(number: String, check: com.trimail.domain.model.LiveCheck?) {
+        // A failed read is remembered too, so we don't hammer the carrier; it's retried after a few hours.
+        live.put(number, check ?: com.trimail.domain.model.LiveCheck(PackageStatus.NONE, null, null, System.currentTimeMillis()))
+    }
 
     init {
         // Package emails saved before delivery status existed get read once.
@@ -107,11 +143,28 @@ fun TrackerScreen(onBack: () -> Unit, onOpenThread: (String) -> Unit, vm: Tracke
     val ctx = LocalContext.current
     val deck = Deck.colors
 
+    val queue by vm.checkQueue.collectAsState()
+    val checking by vm.checking.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(packages) { vm.onPackages(packages) }
+
     Scaffold(
         containerColor = deck.background,
-        topBar = { DeckTopBar("Packages & Bills", onBack) },
+        topBar = {
+            DeckTopBar("Packages & Bills", onBack) {
+                if (tab == 0) com.trimail.ui.components.DeckIconButton(Icons.Default.Refresh, "Re-check with carriers", { vm.recheck() })
+            }
+        },
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
+      Box(Modifier.padding(padding).fillMaxSize()) {
+        // Reads carrier tracking pages behind the list (covered by it), one package at a time.
+        LiveChecker(queue, onChecking = { vm.checking.value = it }, onResult = vm::record)
+        Column(Modifier.fillMaxSize().background(deck.background)) {
+            checking?.let { n ->
+                Text(
+                    "Checking with the carrier… ${n.takeLast(8)}", style = MaterialTheme.typography.labelMedium,
+                    color = Deck.colors.textMuted, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
             val active = packages.count { !it.settled }
             Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PillButton(if (active > 0) "Packages · $active on the way" else "Packages · ${packages.size}", { tab = 0 }, icon = Icons.Default.LocalShipping, color = Category.RECEIPTS.color(), filled = tab == 0)
@@ -141,6 +194,7 @@ fun TrackerScreen(onBack: () -> Unit, onOpenThread: (String) -> Unit, vm: Tracke
                 }
             }
         }
+      }
     }
 }
 
@@ -258,11 +312,11 @@ private fun PackageCard(
     ctx: android.content.Context,
     onOpenThread: (String) -> Unit,
 ) {
-    val tint = p.status.color()
+    val tint = if (p.assumed) p.status.color().copy(alpha = 0.7f) else p.status.color()
     val trackTitle = "${p.carrier} · ${p.number.takeLast(8)}"
     DeckCard(tint = if (p.settled) null else tint, modifier = Modifier.fillMaxWidth(), onClick = { TrackActivity.open(ctx, p.url, trackTitle) }) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatusPill(p.status.label, tint, icon = p.status.icon())
+            StatusPill(if (p.assumed) "Likely delivered" else p.status.label, tint, icon = p.status.icon())
             AccountBadge(account)
             Spacer(Modifier.weight(1f))
             Text(relativeTime(p.latest.dateMillis), style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted)
@@ -283,6 +337,9 @@ private fun PackageCard(
             p.location?.let { "📍 $it" },
             p.eta?.let { "Arriving $it" },
         )
+        p.detail?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = tint, modifier = Modifier.padding(top = 8.dp))
+        }
         if (where.isNotEmpty()) {
             Text(
                 where.joinToString("   "), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
@@ -297,8 +354,13 @@ private fun PackageCard(
                 { onOpenThread(p.latest.key) }, icon = Icons.Default.Email, color = Deck.colors.textMuted,
             )
         }
+        val source = when {
+            p.checkedAt != null && !p.assumed && p.detail != null -> "checked with ${p.carrier} ${relativeTime(p.checkedAt)}"
+            p.assumed -> "delivery date has passed — tap Track live to confirm"
+            else -> "from your emails"
+        }
         Text(
-            "${p.carrier} · ${p.number}", style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
+            "${p.carrier} · ${p.number} · $source", style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
             modifier = Modifier.padding(top = 8.dp),
         )
     }
@@ -328,3 +390,64 @@ private fun JourneyBar(step: Int, tint: Color) {
         }
     }
 }
+
+/**
+ * Loads each queued package's carrier tracking page in a WebView kept behind the list and reads the
+ * page text for the current status — the same page "Track live" shows, read for you.
+ */
+@android.annotation.SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun LiveChecker(
+    queue: List<TrackedPackage>,
+    onChecking: (String?) -> Unit,
+    onResult: (String, com.trimail.domain.model.LiveCheck?) -> Unit,
+) {
+    var web by remember { mutableStateOf<android.webkit.WebView?>(null) }
+    androidx.compose.ui.viewinterop.AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            android.webkit.WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.blockNetworkImage = true
+                webViewClient = object : android.webkit.WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): Boolean {
+                        val sc = request.url.scheme?.lowercase()
+                        return sc != "https" && sc != "http"
+                    }
+                }
+                web = this
+            }
+        },
+    )
+    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { web?.destroy(); onChecking(null) } }
+    androidx.compose.runtime.LaunchedEffect(web, queue) {
+        val w = web ?: return@LaunchedEffect
+        for (p in queue) {
+            onChecking(p.number)
+            val result = kotlinx.coroutines.withTimeoutOrNull(25_000) {
+                w.loadUrl(p.url)
+                kotlinx.coroutines.delay(3_000)
+                var found: com.trimail.domain.model.LiveCheck? = null
+                while (found == null) {
+                    found = ShipmentStatus.readLivePage(p.number, pageText(w))
+                    if (found == null) kotlinx.coroutines.delay(1_500)
+                }
+                found
+            }
+            onResult(p.number, result)
+        }
+        onChecking(null)
+        w.loadUrl("about:blank")
+    }
+}
+
+private suspend fun pageText(w: android.webkit.WebView): String =
+    kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        w.evaluateJavascript("(function(){return document.body ? document.body.innerText : '';})()") { raw ->
+            val text = runCatching { org.json.JSONArray("[$raw]").getString(0) }.getOrDefault("")
+            if (cont.isActive) cont.resumeWith(Result.success(text))
+        }
+    }

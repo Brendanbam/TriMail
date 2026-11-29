@@ -102,13 +102,79 @@ object ShipmentStatus {
     private fun eta(text: String): String? =
         ETA.find(text)?.groupValues?.get(1)?.trim()?.trimEnd(',', '.')?.replaceFirstChar { it.uppercase() }
 
+    // ------------------------------------------------------------------ carrier tracking pages
+
+    private val LINE_STATUS = listOf(
+        PackageStatus.DELIVERED to Regex("(?i)^(delivered\\b.*|your (?:item|package|shipment) (?:was|has been) delivered.*|delivery complete.*)$"),
+        PackageStatus.EXCEPTION to Regex("(?i)^(alert\\b.*|delivery exception.*|delivery attempt.*|exception\\b.*|undeliverable.*|return(?:ed)? to sender.*|delayed.*|available for pickup.*|notice left.*)$"),
+        PackageStatus.OUT_FOR_DELIVERY to Regex("(?i)^(out for delivery.*|on (?:the|its) way to you today.*)$"),
+        PackageStatus.IN_TRANSIT to Regex("(?i)^(in transit.*|moving through network.*|on the way.*|on its way.*|arrived (?:at|in) .*|departed .*|accepted .*|picked up.*|shipped.*|in-transit.*|arriving .*|we have your package.*|on schedule.*)$"),
+        PackageStatus.LABEL_CREATED to Regex("(?i)^(label created.*|shipping label created.*|pre-shipment.*|shipment information sent.*|label created, not yet in system.*|we're waiting.*)$"),
+    )
+
+    /**
+     * Reads the visible text of a carrier's tracking page. Pages list the newest event first, so the
+     * first status line after the tracking number is the current status.
+     */
+    fun readLivePage(trackingNumber: String, pageText: String, now: Long = System.currentTimeMillis()): com.trimail.domain.model.LiveCheck? {
+        if (pageText.isBlank()) return null
+        val at = pageText.indexOf(trackingNumber).takeIf { it >= 0 } ?: pageText.indexOf(trackingNumber.takeLast(10)).takeIf { it >= 0 } ?: 0
+        val window = pageText.substring(at, (at + 5000).coerceAtMost(pageText.length))
+        val lines = window.lines().map { it.trim() }.filter { it.isNotEmpty() && it.length < 200 }
+        for ((i, line) in lines.withIndex()) {
+            val st = LINE_STATUS.firstOrNull { it.second.matches(line) }?.first ?: continue
+            val near = lines.subList(i, (i + 6).coerceAtMost(lines.size)).joinToString("\n")
+            val city = CITY_STATE.findAll(near).firstOrNull { it.groupValues[2] in US_STATES }
+                ?.let { "${titleCase(cityName(it.groupValues[1]))}, ${it.groupValues[2]}" }
+            return com.trimail.domain.model.LiveCheck(st, city, line.take(80), now)
+        }
+        // No headline line: fall back to sentence reading ("Your item was delivered ... in CHEYENNE, WY").
+        val info = read("", window)
+        return if (info.status == PackageStatus.NONE) null
+        else com.trimail.domain.model.LiveCheck(info.status, info.location, null, now)
+    }
+
+    // ------------------------------------------------------------------ delivery-date reasoning
+
+    private val MONTHS = listOf("jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec")
+
+    /** Turns "Saturday, October 31" / "Nov 3" / "11/3" / "tomorrow" (said in an email sent at [sentAt]) into a date. */
+    fun etaDate(eta: String, sentAt: Long): java.time.LocalDate? {
+        val zone = java.time.ZoneId.systemDefault()
+        val sent = java.time.Instant.ofEpochMilli(sentAt).atZone(zone).toLocalDate()
+        val e = eta.lowercase()
+        if (e.startsWith("today")) return sent
+        if (e.startsWith("tomorrow")) return sent.plusDays(1)
+        Regex("([a-z]{3})[a-z]*\\.?\\s+(\\d{1,2})").findAll(e).forEach { m ->
+            val mi = MONTHS.indexOf(m.groupValues[1])
+            if (mi >= 0) return dateNear(sent, mi + 1, m.groupValues[2].toInt())
+        }
+        Regex("(\\d{1,2})/(\\d{1,2})").find(e)?.let { return dateNear(sent, it.groupValues[1].toInt(), it.groupValues[2].toInt()) }
+        val days = listOf("mon","tue","wed","thu","fri","sat","sun")
+        days.indexOfFirst { e.startsWith(it) }.takeIf { it >= 0 }?.let { d ->
+            var date = sent
+            repeat(7) { if (date.dayOfWeek.value - 1 == d) return date; date = date.plusDays(1) }
+        }
+        return null
+    }
+
+    private fun dateNear(sent: java.time.LocalDate, month: Int, day: Int): java.time.LocalDate? = runCatching {
+        var d = java.time.LocalDate.of(sent.year, month, day)
+        if (d.isBefore(sent.minusMonths(6))) d = d.plusYears(1)
+        d
+    }.getOrNull()
+
     // ------------------------------------------------------------------ grouping
 
     private val CARRIER_SENDERS = Regex("(?i)(usps|ups\\.com|fedex|dhl|ontrac|informeddelivery|lasership|narvar|aftership|shipment-tracking|route\\.com)")
     private const val STALE_MS = 21L * 24 * 60 * 60 * 1000
 
     /** Turns tracking-bearing emails into one entry per package, newest news first. */
-    fun group(messages: List<EmailMessage>, now: Long = System.currentTimeMillis()): List<TrackedPackage> {
+    fun group(
+        messages: List<EmailMessage>,
+        now: Long = System.currentTimeMillis(),
+        live: Map<String, com.trimail.domain.model.LiveCheck> = emptyMap(),
+    ): List<TrackedPackage> {
         val byNumber = LinkedHashMap<String, MutableList<Pair<EmailMessage, com.trimail.domain.model.TrackingInfo>>>()
         for (m in messages) for (t in m.tracking) byNumber.getOrPut(t.number) { mutableListOf() } += m to t
         return byNumber.map { (number, items) ->
@@ -125,17 +191,29 @@ object ShipmentStatus {
             val source = delivered ?: withStatus ?: newest
             val merchant = sorted.firstOrNull { !CARRIER_SENDERS.containsMatchIn(it.first.fromEmail + " " + it.first.fromName) }
                 ?.first?.displayFrom ?: "${newest.second.carrier} package"
+            val etaItem = sorted.firstOrNull { it.second.eta != null }
+            val check = live[number]?.takeIf { it.status != PackageStatus.NONE }
+            // Emails often stop at "Expected delivery…". If that day is well past (or there's been no news
+            // for weeks), it was almost certainly delivered — say so, as a guess, until the carrier confirms.
+            val etaPassed = etaItem?.let { etaDate(it.second.eta!!, it.first.dateMillis) }
+                ?.let { java.time.LocalDate.now().isAfter(it.plusDays(2)) } == true
+            val stale = now - newest.first.dateMillis > STALE_MS
+            val guess = check == null && status != PackageStatus.DELIVERED && status != PackageStatus.EXCEPTION && (etaPassed || stale)
+            val finalStatus = check?.status ?: if (guess) PackageStatus.DELIVERED else status
             TrackedPackage(
                 number = number,
                 carrier = newest.second.carrier,
                 url = newest.second.url,
-                status = status,
-                location = source.second.location ?: sorted.firstNotNullOfOrNull { it.second.location },
-                eta = if (status == PackageStatus.DELIVERED) null else sorted.firstNotNullOfOrNull { it.second.eta },
+                status = finalStatus,
+                location = check?.location ?: source.second.location ?: sorted.firstNotNullOfOrNull { it.second.location },
+                eta = if (finalStatus == PackageStatus.DELIVERED) null else etaItem?.second?.eta,
                 merchant = merchant,
                 latest = newest.first,
                 emails = sorted.map { it.first }.distinctBy { it.key },
-                settled = status == PackageStatus.DELIVERED || now - newest.first.dateMillis > STALE_MS,
+                settled = finalStatus == PackageStatus.DELIVERED || stale,
+                assumed = guess,
+                detail = check?.detail,
+                checkedAt = live[number]?.checkedAt,
             )
         }.sortedWith(compareBy<TrackedPackage> { it.settled }.thenByDescending { it.latest.dateMillis })
     }

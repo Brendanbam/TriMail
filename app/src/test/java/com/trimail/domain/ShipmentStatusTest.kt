@@ -54,3 +54,56 @@ class ShipmentStatusTest {
         assertEquals(PackageStatus.OUT_FOR_DELIVERY, t.first().status)
     }
 }
+
+class LiveTrackingTest {
+    @org.junit.Test fun uspsPage() {
+        val page = """
+            USPS Tracking®
+            Tracking Number:
+            9436250206079013099283
+            Copy
+            Latest Update
+            Your item was delivered in or at the mailbox at 1:42 pm on October 31, 2026 in CHEYENNE, WY 82001.
+            Delivered
+            Delivered, In/At Mailbox
+            CHEYENNE, WY 82001
+            October 31, 2026, 1:42 pm
+            Out for Delivery
+            CHEYENNE, WY 82001
+        """.trimIndent()
+        val r = com.trimail.domain.classify.ShipmentStatus.readLivePage("9436250206079013099283", page)!!
+        org.junit.Assert.assertEquals(com.trimail.domain.model.PackageStatus.DELIVERED, r.status)
+        org.junit.Assert.assertEquals("Cheyenne, WY", r.location)
+    }
+
+    @org.junit.Test fun fedexInTransit() {
+        val page = "FedEx\nTRACKING ID\n385573747699\nIn transit\nOn the way\nMEMPHIS, TN\nEstimated delivery\nTue 12/1"
+        val r = com.trimail.domain.classify.ShipmentStatus.readLivePage("385573747699", page)!!
+        org.junit.Assert.assertEquals(com.trimail.domain.model.PackageStatus.IN_TRANSIT, r.status)
+        org.junit.Assert.assertEquals("Memphis, TN", r.location)
+    }
+
+    @org.junit.Test fun etaDates() {
+        val sent = java.time.LocalDate.of(2026, 10, 28).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        org.junit.Assert.assertEquals(java.time.LocalDate.of(2026, 10, 31), com.trimail.domain.classify.ShipmentStatus.etaDate("Saturday, October 31", sent))
+        org.junit.Assert.assertEquals(java.time.LocalDate.of(2026, 10, 29), com.trimail.domain.classify.ShipmentStatus.etaDate("Tomorrow", sent))
+    }
+
+    @org.junit.Test fun oldEmailOnlyPackageIsLikelyDelivered() {
+        val day = 86_400_000L
+        val now = java.time.LocalDate.of(2026, 11, 29).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val sent = now - 30 * day
+        val m = com.trimail.domain.model.EmailMessage(
+            key = "k", accountId = "a", threadKey = "t", folder = com.trimail.domain.model.Folder.INBOX, fromName = "Jomashop", fromEmail = "x@jomashop.com",
+            to = emptyList(), cc = emptyList(), subject = "s", snippet = "", bodyText = "", bodyHtml = null,
+            dateMillis = sent, isRead = true, isStarred = false, isOutgoing = false, hasAttachments = false,
+            category = com.trimail.domain.model.Category.RECEIPTS, needsReply = false, listUnsubscribe = null, listUnsubscribePost = null, messageIdHeader = null,
+            references = null, snoozedUntil = null, pinned = false, muted = false, labels = emptyList(),
+            tracking = listOf(com.trimail.domain.model.TrackingInfo("USPS", "9436", "u", com.trimail.domain.model.PackageStatus.IN_TRANSIT, null, "Saturday, October 31")),
+            billDueDate = null, billAmount = null,
+        )
+        val p = com.trimail.domain.classify.ShipmentStatus.group(listOf(m), now).single()
+        org.junit.Assert.assertEquals(com.trimail.domain.model.PackageStatus.DELIVERED, p.status)
+        org.junit.Assert.assertTrue(p.assumed)
+    }
+}

@@ -72,7 +72,16 @@ data class TrackedPackage(
     val emails: List<EmailMessage>,
     /** Delivered, or no news for weeks — shown in the "Delivered & older" section. */
     val settled: Boolean,
+    /** Status is a best guess (delivery date long past, no carrier confirmation yet). */
+    val assumed: Boolean = false,
+    /** Latest scan read from the carrier's tracking page, e.g. "Delivered, In/At Mailbox". */
+    val detail: String? = null,
+    /** When the carrier's page was last read (null = never). */
+    val checkedAt: Long? = null,
 )
+
+/** Result of reading a carrier tracking page. */
+data class LiveCheck(val status: PackageStatus, val location: String?, val detail: String?, val checkedAt: Long)
 
 data class Attachment(
     val id: Long,
