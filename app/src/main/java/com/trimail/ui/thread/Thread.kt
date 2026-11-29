@@ -34,6 +34,8 @@ import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LocalShipping
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Payments
@@ -305,6 +307,9 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
         val lastKey = thread.lastOrNull()?.key
         val tracking = thread.flatMap { it.tracking }.distinctBy { it.number }
         val bill = thread.lastOrNull { it.billAmount != null || it.billDueDate != null }
+        val otp = remember(thread) {
+            thread.lastOrNull { !it.isOutgoing }?.let { com.trimail.domain.util.OtpExtractor.find(it.subject, it.bodyText.ifBlank { it.snippet }) }
+        }
         // No one-tap unsubscribe on scams: it would only confirm the address is live.
         val unsub = thread.lastOrNull {
             it.listUnsubscribe != null && !it.isOutgoing &&
@@ -331,6 +336,26 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
             }
 
             // ---- smart extraction cards above the conversation
+            if (otp != null) {
+                item(key = "otp") {
+                    val tint = Color(0xFF8B5CF6)
+                    DeckCard(tint = tint, modifier = Modifier.fillMaxWidth()) {
+                        CardHeader(Icons.Default.Key, "Sign-in code", tint)
+                        Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                otp,
+                                Modifier.weight(1f).clickable { com.trimail.sync.CodeClipboard.copy(ctx, otp) },
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                letterSpacing = androidx.compose.ui.unit.TextUnit(4f, androidx.compose.ui.unit.TextUnitType.Sp),
+                            )
+                            PillButton("Copy", { com.trimail.sync.CodeClipboard.copy(ctx, otp) }, icon = Icons.Default.ContentCopy, color = tint, filled = true)
+                        }
+                    }
+                }
+            }
             if (tracking.isNotEmpty()) {
                 item(key = "tracking") {
                     DeckCard(tint = Category.RECEIPTS.color(), modifier = Modifier.fillMaxWidth()) {

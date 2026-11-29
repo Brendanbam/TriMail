@@ -46,6 +46,8 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         const val ACTION_READ = "com.trimail.action.READ"
         const val ACTION_ARCHIVE = "com.trimail.action.ARCHIVE"
         const val ACTION_REPLY = "com.trimail.action.REPLY"
+        const val ACTION_COPY_CODE = "com.trimail.action.COPY_CODE"
+        const val EXTRA_CODE = "otp_code"
         const val OPEN_KEY = "open_message_key"
     }
 
@@ -74,22 +76,32 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
             val label = account?.label ?: "Mail"
             list.take(8).forEach { m ->
                 val id = m.key.hashCode()
-                val n = NotificationCompat.Builder(context, CHANNEL_MAIL)
+                val code = com.trimail.domain.util.OtpExtractor.find(m.subject, m.bodyText.ifBlank { m.snippet })
+                val b = NotificationCompat.Builder(context, CHANNEL_MAIL)
                     .setSmallIcon(R.drawable.ic_notification)
                     .setColor(color)
                     .setContentTitle(if (snoozed) "⏰ ${m.displayFrom}" else m.displayFrom)
                     .setContentText(m.subject.ifBlank { "(no subject)" })
-                    .setStyle(NotificationCompat.BigTextStyle().bigText("${m.subject}\n${m.snippet}"))
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(
+                        (if (code != null) "Code: $code\n" else "") + "${m.subject}\n${m.snippet}"
+                    ))
                     .setSubText(label)
                     .setWhen(m.dateMillis)
                     .setGroup(group)
                     .setAutoCancel(true)
                     .setCategory(NotificationCompat.CATEGORY_EMAIL)
                     .setContentIntent(openIntent(m.key, id))
-                    .addAction(0, "Mark read", actionIntent(ACTION_READ, m.key, id, group))
-                    .addAction(0, "Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group))
-                    .addAction(replyAction(m.key, id, group))
-                    .build()
+                if (code != null) {
+                    // Code emails: copy button first (Android shows at most three), no reply.
+                    b.addAction(0, "Copy $code", copyIntent(code, m.key, id, group))
+                        .addAction(0, "Mark read", actionIntent(ACTION_READ, m.key, id, group))
+                        .addAction(0, "Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group))
+                } else {
+                    b.addAction(0, "Mark read", actionIntent(ACTION_READ, m.key, id, group))
+                        .addAction(0, "Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group))
+                        .addAction(replyAction(m.key, id, group))
+                }
+                val n = b.build()
                 runCatching { nm.notify(id, n) }
             }
             val summary = NotificationCompat.Builder(context, CHANNEL_MAIL)
@@ -168,6 +180,17 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         return PendingIntent.getBroadcast(context, (action + key).hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
+    private fun copyIntent(code: String, key: String, id: Int, group: String): PendingIntent {
+        val i = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_COPY_CODE
+            putExtra(EXTRA_KEY, key)
+            putExtra(EXTRA_NOTIF_ID, id)
+            putExtra(EXTRA_GROUP, group)
+            putExtra(EXTRA_CODE, code)
+        }
+        return PendingIntent.getBroadcast(context, (ACTION_COPY_CODE + key).hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
     private fun replyAction(key: String, id: Int, group: String): NotificationCompat.Action {
         val input = RemoteInput.Builder(REPLY_INPUT).setLabel("Reply…").build()
         val i = Intent(context, NotificationActionReceiver::class.java).apply {
@@ -208,6 +231,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
         scope.launch {
             try {
                 when (intent.action) {
+                    NotificationHelper.ACTION_COPY_CODE -> {
+                        intent.getStringExtra(NotificationHelper.EXTRA_CODE)?.let { CodeClipboard.copy(context, it) }
+                        repo.setRead(key, true)
+                    }
                     NotificationHelper.ACTION_READ -> repo.setRead(key, true)
                     NotificationHelper.ACTION_ARCHIVE -> repo.archive(key)
                     NotificationHelper.ACTION_REPLY -> {
@@ -222,6 +249,25 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 ep.widget().refresh()
                 pending.finish()
             }
+        }
+    }
+}
+
+/** Copies a sign-in code, flagged sensitive so Android hides it in the clipboard preview. */
+object CodeClipboard {
+    fun copy(context: Context, code: String) {
+        val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+        val clip = android.content.ClipData.newPlainText("Verification code", code)
+        clip.description.extras = android.os.PersistableBundle().apply {
+            putBoolean(
+                if (Build.VERSION.SDK_INT >= 33) android.content.ClipDescription.EXTRA_IS_SENSITIVE else "android.content.extra.IS_SENSITIVE",
+                true,
+            )
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { cm.setPrimaryClip(clip) }
+            // Android 13+ shows its own "Copied" bubble.
+            if (Build.VERSION.SDK_INT < 33) android.widget.Toast.makeText(context, "Code $code copied", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 }
