@@ -132,6 +132,7 @@ dependencies {
     implementation(libs.jakarta.mail.android)
     implementation(libs.jakarta.activation.android)
     implementation(libs.security.crypto)
+    implementation(libs.glance.appwidget)
 
     testImplementation(libs.junit)
 }

@@ -65,10 +65,12 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_ROUTE = "route"
+        const val ACTION_COMPOSE = "com.trimail.action.COMPOSE"
         private val SAFE_ROUTES = setOf("accounts", "clean", "rules", "settings", "tracker")
     }
 
     @Inject lateinit var settingsRepo: SettingsRepository
+    @Inject lateinit var widgetUpdater: com.trimail.widget.WidgetUpdater
 
     private var pendingRoute by mutableStateOf<String?>(null)
 
@@ -133,6 +135,12 @@ class MainActivity : ComponentActivity() {
         routeFrom(intent)?.let { pendingRoute = it }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // Reads/archives done in the app change the counts on the home screen widget.
+        widgetUpdater.refresh()
+    }
+
     override fun onResume() {
         super.onResume()
         // Android only allows starting the Yahoo push service while the app is on screen (or at boot).
@@ -146,6 +154,7 @@ class MainActivity : ComponentActivity() {
         // MainActivity is exported, so never trust extras blindly: unknown routes would crash navigation.
         intent.getStringExtra(NotificationHelper.OPEN_KEY)?.takeIf { it.isNotBlank() && it.length < 1000 }?.let { return Routes.thread(it) }
         intent.getStringExtra(EXTRA_ROUTE)?.takeIf { it in SAFE_ROUTES }?.let { return it }
+        if (intent.action == ACTION_COMPOSE) return Routes.compose("NEW")
         if (intent.action == Intent.ACTION_SENDTO) {
             val to = intent.data?.schemeSpecificPart?.substringBefore('?')
             return Routes.compose("NEW", to = to)

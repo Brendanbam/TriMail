@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">TriMail</string>
+    <string name="widget_description">Unread mail across your 3 inboxes, Needs Reply, Waiting On and your newest emails</string>
 </resources>

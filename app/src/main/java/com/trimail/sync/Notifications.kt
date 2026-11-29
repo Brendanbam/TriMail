@@ -191,6 +191,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
 interface ReceiverEntryPoint {
     fun repo(): MailRepository
     fun notifier(): NotificationHelper
+    fun widget(): com.trimail.widget.WidgetUpdater
 }
 
 class NotificationActionReceiver : BroadcastReceiver() {
@@ -218,6 +219,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
             } catch (_: Exception) {
             } finally {
                 notifier.cancel(id)
+                ep.widget().refresh()
                 pending.finish()
             }
         }

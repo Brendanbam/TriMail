@@ -71,6 +71,7 @@ class SyncCoordinator @Inject constructor(
     private val accounts: AccountRepository,
     private val settings: SettingsRepository,
     private val notifier: NotificationHelper,
+    private val widget: com.trimail.widget.WidgetUpdater,
 ) {
     private val mutex = Mutex()
 
@@ -83,6 +84,7 @@ class SyncCoordinator @Inject constructor(
         if (s.notifications) notifier.notifyNew(summary.newMessages, accountList)
         accountList.filter { it.needsReauth }.forEach { notifier.notifyReauth(it) }
         runCatching { maybeAutoClean() }
+        widget.refresh()
         summary.errors
     }
 
@@ -128,6 +130,7 @@ class SnoozeWorker @AssistedInject constructor(
     private val repo: MailRepository,
     private val accounts: AccountRepository,
     private val notifier: NotificationHelper,
+    private val widget: com.trimail.widget.WidgetUpdater,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         val key = inputData.getString(KEY) ?: return Result.success()
@@ -135,6 +138,7 @@ class SnoozeWorker @AssistedInject constructor(
         if (msg.snoozedUntil == null) return Result.success()
         repo.unsnooze(key)
         repo.getMessage(key)?.let { notifier.notifyNew(listOf(it), accounts.getAccounts(), snoozed = true) }
+        widget.refresh()
         return Result.success()
     }
 

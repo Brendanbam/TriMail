@@ -174,6 +174,46 @@ abstract class MessageDao {
     )
     abstract fun countWaitingOn(cutoff: Long, since: Long): Flow<Int>
 
+    // ---------- widget snapshots ----------
+
+    @Query("SELECT accountId, COUNT(*) AS count FROM messages WHERE folder = 'INBOX' AND isRead = 0 AND snoozedUntil IS NULL GROUP BY accountId")
+    abstract suspend fun unreadCountsNow(): List<AccountCount>
+
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE folder = 'INBOX' AND isRead = 0 AND isOutgoing = 0 AND muted = 0 AND snoozedUntil IS NULL ORDER BY dateMillis DESC LIMIT :limit")
+    abstract suspend fun latestUnread(limit: Int): List<MessageEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM messages m
+        WHERE m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
+          AND m.folder != 'TRASH' AND m.dateMillis > :since
+          AND NOT EXISTS (
+              SELECT 1 FROM messages r
+              WHERE r.threadKey = m.threadKey AND r.isOutgoing = 1 AND r.dateMillis > m.dateMillis
+          )
+          AND m.id IN (
+              SELECT id FROM (SELECT id, MAX(dateMillis) FROM messages WHERE isOutgoing = 0 GROUP BY threadKey)
+          )
+        """
+    )
+    abstract suspend fun countNeedsReplyNow(since: Long): Int
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM messages m
+        WHERE m.isOutgoing = 1 AND m.followUpDismissed = 0
+          AND m.dateMillis < :cutoff AND m.dateMillis > :since
+          AND NOT EXISTS (
+              SELECT 1 FROM messages r
+              WHERE r.threadKey = m.threadKey AND r.isOutgoing = 0 AND r.dateMillis > m.dateMillis
+          )
+          AND m.id IN (
+              SELECT id FROM (SELECT id, MAX(dateMillis) FROM messages WHERE isOutgoing = 1 GROUP BY threadKey)
+          )
+        """
+    )
+    abstract suspend fun countWaitingOnNow(cutoff: Long, since: Long): Int
+
     // ---------- auto-clean ----------
 
     @Query(
