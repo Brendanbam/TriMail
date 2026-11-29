@@ -38,11 +38,30 @@ class SyncScheduler @Inject constructor(@ApplicationContext private val context:
         wm.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, req)
     }
 
+    /** Sync as soon as there's a connection. KEEP: a second tap never cancels a sync that's already running. */
     fun syncNow() {
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(network)
             .build()
-        wm.enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE, req)
+        wm.enqueueUniqueWork(NOW, ExistingWorkPolicy.KEEP, req)
+    }
+
+    /** Retries queued server changes shortly, once online (kept separate so it can't cancel a running sync). */
+    fun scheduleRetry() {
+        val req = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(network)
+            .setInitialDelay(30, TimeUnit.SECONDS)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+            .build()
+        wm.enqueueUniqueWork(RETRY, ExistingWorkPolicy.KEEP, req)
+    }
+
+    /** Redraws the widget after the refresh button's hourglass would have expired (covers offline taps). */
+    fun scheduleWidgetTimeout() {
+        val req = OneTimeWorkRequestBuilder<com.trimail.widget.WidgetTimeoutWorker>()
+            .setInitialDelay(com.trimail.widget.WidgetSyncState.MAX_MS + 2_000, TimeUnit.MILLISECONDS)
+            .build()
+        wm.enqueueUniqueWork(WIDGET_TIMEOUT, ExistingWorkPolicy.REPLACE, req)
     }
 
     fun scheduleSnooze(key: String, until: Long) {
@@ -61,6 +80,8 @@ class SyncScheduler @Inject constructor(@ApplicationContext private val context:
     companion object {
         const val PERIODIC = "trimail_periodic_sync"
         const val NOW = "trimail_sync_now"
+        const val RETRY = "trimail_retry"
+        const val WIDGET_TIMEOUT = "trimail_widget_timeout"
     }
 }
 
@@ -130,6 +151,9 @@ class SyncWorker @AssistedInject constructor(
         coordinator.run()
         runCatching { coordinator.backfill() }
         Result.success()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        widget.refresh(syncFinished = true)
+        throw e
     } catch (e: Exception) {
         widget.refresh(syncFinished = true)
         if (runAttemptCount < 3) Result.retry() else Result.failure()

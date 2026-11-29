@@ -159,7 +159,7 @@ class ThreadViewModel @Inject constructor(
     }
 
     private fun markRead(k: String) = viewModelScope.launch {
-        runCatching { if (repo.getMessage(k)?.isRead == false) repo.setRead(k, true) }
+        runCatching { repo.markThreadRead(k) }
     }
 
     private fun act(done: String?, close: Boolean, block: suspend (String) -> Unit) {

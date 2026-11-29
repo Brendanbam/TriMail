@@ -35,6 +35,8 @@ abstract class MessageDao {
                 GROUP BY threadKey
             )
         )
+        -- A snoozed conversation stays hidden until it wakes up or a newer reply arrives.
+        AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.threadKey = messages.threadKey AND s.snoozedUntil IS NOT NULL AND s.dateMillis >= messages.dateMillis)
         ORDER BY pinned DESC, dateMillis DESC LIMIT :limit
         """
     )
@@ -133,7 +135,15 @@ abstract class MessageDao {
 
     // ---------- counts (Triage Radar) ----------
 
-    @Query("SELECT COUNT(DISTINCT threadKey) FROM messages WHERE folder = 'INBOX' AND snoozedUntil IS NULL")
+    @Query(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT threadKey, MAX(dateMillis) AS d FROM messages
+            WHERE folder = 'INBOX' AND snoozedUntil IS NULL GROUP BY threadKey
+        ) t
+        WHERE NOT EXISTS (SELECT 1 FROM messages s WHERE s.threadKey = t.threadKey AND s.snoozedUntil IS NOT NULL AND s.dateMillis >= t.d)
+        """
+    )
     abstract fun countInboxThreads(): Flow<Int>
 
     @Query("SELECT COUNT(*) FROM messages WHERE snoozedUntil IS NOT NULL")
@@ -192,10 +202,11 @@ abstract class MessageDao {
                 GROUP BY threadKey
             )
         )
+        AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.threadKey = messages.threadKey AND s.snoozedUntil IS NOT NULL AND s.dateMillis >= messages.dateMillis)
         ORDER BY dateMillis DESC LIMIT :limit
         """
     )
-    abstract suspend fun latestInboxThreads(limit: Int): List<MessageEntity>
+    abstract fun observeLatestInboxThreads(limit: Int): Flow<List<MessageEntity>>
 
     @Query(
         """
@@ -244,6 +255,14 @@ abstract class MessageDao {
 
     @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE msgKey IN (:keys)")
     abstract suspend fun getByKeys(keys: List<String>): List<MessageEntity>
+
+    /** Full rows (with bodies) — for the few messages about to be notified. */
+    @Query("SELECT * FROM messages WHERE msgKey IN (:keys)")
+    abstract suspend fun getFullByKeys(keys: List<String>): List<MessageEntity>
+
+    /** Every message in a conversation (no bodies), for whole-conversation actions. */
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE threadKey = :threadKey")
+    abstract suspend fun threadMembers(threadKey: String): List<MessageEntity>
 
     @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE folder = 'INBOX' AND isOutgoing = 0 AND fromEmail = :email COLLATE NOCASE")
     abstract suspend fun inboxFromSender(email: String): List<MessageEntity>

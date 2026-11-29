@@ -160,7 +160,15 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         runCatching { nm.notify(9001, n) }
     }
 
-    fun cancel(id: Int) = nm.cancel(id)
+    /** Cancels one email's notification, and its account summary if that was the last one in the group. */
+    fun cancel(id: Int, group: String? = null) {
+        nm.cancel(id)
+        if (group == null || Build.VERSION.SDK_INT < 24) return
+        val mgr = context.getSystemService(NotificationManager::class.java) ?: return
+        val left = runCatching { mgr.activeNotifications }.getOrDefault(emptyArray())
+            .count { it.notification.group == group && it.id != id && it.id != group.hashCode() }
+        if (left == 0) nm.cancel(group.hashCode())
+    }
 
     private fun openIntent(key: String?, requestCode: Int): PendingIntent {
         val i = Intent(context, MainActivity::class.java).apply {
@@ -227,6 +235,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val notifier = ep.notifier()
         val key = intent.getStringExtra(NotificationHelper.EXTRA_KEY) ?: return
         val id = intent.getIntExtra(NotificationHelper.EXTRA_NOTIF_ID, 0)
+        val group = intent.getStringExtra(NotificationHelper.EXTRA_GROUP)
         val pending = goAsync()
         scope.launch {
             try {
@@ -245,7 +254,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
             } catch (_: Exception) {
             } finally {
-                notifier.cancel(id)
+                notifier.cancel(id, group)
                 ep.widget().refresh()
                 pending.finish()
             }

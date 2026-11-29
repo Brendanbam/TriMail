@@ -259,7 +259,10 @@ class GmailProvider @Inject constructor(
         } while (pageToken != null)
         toFetch.removeAll(deleted)
         val msgs = fetchAll(token, account, toFetch.toList())
-        return SyncResult(msgs, account.copy(gmailHistoryId = latest), initial = false, deletedRemoteIds = deleted.toList())
+        // Anything not kept was moved to spam, became a draft, or no longer exists: remove it from TriMail too.
+        val kept = msgs.mapTo(HashSet()) { it.remoteId }
+        val dropped = toFetch.filter { it !in kept }
+        return SyncResult(msgs, account.copy(gmailHistoryId = latest), initial = false, deletedRemoteIds = deleted.toList() + dropped)
     }
 
     private suspend fun listIds(token: String, label: String, max: Int): List<String> {
@@ -285,10 +288,16 @@ class GmailProvider @Inject constructor(
     private fun decode(data: String?): ByteArray =
         if (data.isNullOrEmpty()) ByteArray(0) else Base64.getUrlDecoder().decode(data.replace("=", ""))
 
+    /** Gmail returns part bytes in the sender's charset; honour it so accents and £/€ don't turn into "Â£". */
+    private fun charsetOf(part: JsonObject): java.nio.charset.Charset =
+        com.trimail.data.remote.Charsets2.of(
+            part.arr("headers").map { it.jsonObject }.firstOrNull { it.str("name").equals("Content-Type", true) }?.str("value")
+        )
+
     private fun parse(account: AccountEntity, m: JsonObject): RawMail? {
         val id = m.str("id") ?: return null
         val labels = m.arr("labelIds").map { it.jsonPrimitive.content }
-        if ("DRAFT" in labels || "CHAT" in labels) return null
+        if ("DRAFT" in labels || "CHAT" in labels || "SPAM" in labels) return null
         val threadId = m.str("threadId") ?: id
         val payload = m.obj("payload") ?: JsonObject(emptyMap())
         val headers = HashMap<String, String>()
@@ -312,8 +321,8 @@ class GmailProvider @Inject constructor(
                     filename, mime.ifBlank { "application/octet-stream" },
                     body?.str("size")?.toLongOrNull() ?: 0L, attId,
                 )
-                mime == "text/plain" && text == null -> text = String(decode(body?.str("data")), Charsets.UTF_8)
-                mime == "text/html" && html == null -> html = String(decode(body?.str("data")), Charsets.UTF_8)
+                mime == "text/plain" && text == null -> text = String(decode(body?.str("data")), charsetOf(part))
+                mime == "text/html" && html == null -> html = String(decode(body?.str("data")), charsetOf(part))
             }
         }
         walk(payload)

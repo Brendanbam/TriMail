@@ -74,11 +74,19 @@ class ImapIdleService : Service() {
                 jobs += scope.launch {
                     var backoff = 15_000L
                     while (isActive) {
+                        val started = System.currentTimeMillis()
                         try {
-                            yahoo.idleOnce(account, onStore = { synchronized(stores) { stores += it } }) {
-                                scope.launch { runCatching { coordinator.run() } }
-                            }
+                            yahoo.idleOnce(
+                                account,
+                                onStore = { synchronized(stores) { stores += it } },
+                                onDone = { synchronized(stores) { stores -= it } },
+                            ) { requestSync() }
                             backoff = 15_000L
+                            // Never reconnect in a tight loop if the server keeps ending IDLE straight away.
+                            val elapsed = System.currentTimeMillis() - started
+                            if (elapsed < 5_000) delay(5_000 - elapsed)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (_: Exception) {
                             delay(backoff)
                             backoff = (backoff * 2).coerceAtMost(15 * 60_000L)
@@ -87,6 +95,19 @@ class ImapIdleService : Service() {
                 }
             }
         }
+    }
+
+    /** Coalesces bursts of "new mail" pushes into one sync at a time (plus one queued). */
+    private val syncRequests = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private var syncLoop: Job? = null
+
+    private fun requestSync() {
+        if (syncLoop == null) synchronized(this) {
+            if (syncLoop == null) syncLoop = scope.launch {
+                for (r in syncRequests) runCatching { coordinator.run() }
+            }
+        }
+        syncRequests.trySend(Unit)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {

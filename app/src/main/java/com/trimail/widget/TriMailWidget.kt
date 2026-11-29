@@ -58,6 +58,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -90,22 +106,34 @@ class TriMailWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Single
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val rows = load(context)
-        val syncing = WidgetSyncState.isSyncing(context)
-        provideContent { Content(rows, syncing) }
-    }
-
-    private suspend fun load(context: Context): List<MessageRow> {
         val ep = EntryPointAccessors.fromApplication(context.applicationContext, WidgetEntryPoint::class.java)
-        val db = ep.db()
-        val colorById = db.accountDao().getAll().associate { it.id to it.colorIndex }
-        return db.messageDao().latestInboxThreads(30).map {
-            MessageRow(
-                it.id, it.msgKey, it.fromName.ifBlank { it.fromEmail }, it.subject.ifBlank { "(no subject)" },
-                colorById[it.accountId] ?: 0, it.dateMillis, !it.isRead,
-            )
+        // Live data: a Glance session stays open for a while and later updates only recompose it,
+        // so the list and the hourglass must come from flows, not values read once up here.
+        val rowsFlow = rows(ep.db())
+        val initialRows = rowsFlow.first()
+        val syncFlow = WidgetSyncState.since(context)
+        provideContent {
+            val rows by rowsFlow.collectAsState(initialRows)
+            val since by syncFlow.collectAsState()
+            var tick by remember { mutableIntStateOf(0) }
+            LaunchedEffect(since) {
+                // Let the hourglass expire on its own if a sync never reports back.
+                if (since > 0) { delay((since + WidgetSyncState.MAX_MS - System.currentTimeMillis()).coerceAtLeast(0)); tick++ }
+            }
+            Content(rows, remember(since, tick) { WidgetSyncState.isSyncing(since) })
         }
     }
+
+    private fun rows(db: TriMailDatabase): Flow<List<MessageRow>> =
+        combine(db.accountDao().observeAll(), db.messageDao().observeLatestInboxThreads(30)) { accounts, msgs ->
+            val colorById = accounts.associate { it.id to it.colorIndex }
+            msgs.map {
+                MessageRow(
+                    it.id, it.msgKey, it.fromName.ifBlank { it.fromEmail }, it.subject.ifBlank { "(no subject)" },
+                    colorById[it.accountId] ?: 0, it.dateMillis, !it.isRead,
+                )
+            }
+        }.distinctUntilChanged()
 
     @Composable
     private fun Content(rows: List<MessageRow>, syncing: Boolean) {
@@ -215,15 +243,37 @@ private fun openThread(context: Context, key: String) = openApp(context)
 object WidgetSyncState {
     private const val PREFS = "trimail_widget"
     private const val KEY = "syncing_since"
-    private const val MAX_MS = 90_000L
+    const val MAX_MS = 90_000L
+
+    /** When the current widget-started sync began (0 = none); -1 until read from disk. */
+    private val state = MutableStateFlow(-1L)
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun start(context: Context) = prefs(context).edit().putLong(KEY, System.currentTimeMillis()).apply()
-    fun finish(context: Context) = prefs(context).edit().remove(KEY).apply()
-    fun isSyncing(context: Context): Boolean {
-        val since = prefs(context).getLong(KEY, 0L)
-        return since > 0 && System.currentTimeMillis() - since < MAX_MS
+    fun since(context: Context): StateFlow<Long> {
+        if (state.value < 0) state.compareAndSet(-1L, prefs(context).getLong(KEY, 0L))
+        return state.asStateFlow()
+    }
+
+    fun start(context: Context) {
+        val now = System.currentTimeMillis()
+        prefs(context).edit().putLong(KEY, now).apply()
+        state.value = now
+    }
+
+    fun finish(context: Context) {
+        prefs(context).edit().remove(KEY).apply()
+        state.value = 0L
+    }
+
+    fun isSyncing(since: Long) = since > 0 && System.currentTimeMillis() - since < MAX_MS
+}
+
+/** Safety redraw once the hourglass has expired (e.g. the refresh was tapped while offline). */
+class WidgetTimeoutWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        runCatching { TriMailWidget().updateAll(applicationContext) }
+        return Result.success()
     }
 }
 
@@ -232,8 +282,9 @@ class RefreshAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val ep = EntryPointAccessors.fromApplication(context.applicationContext, WidgetEntryPoint::class.java)
         WidgetSyncState.start(context)
-        TriMailWidget().update(context, glanceId)
         ep.scheduler().syncNow()
+        ep.scheduler().scheduleWidgetTimeout()
+        TriMailWidget().update(context, glanceId)
     }
 }
 

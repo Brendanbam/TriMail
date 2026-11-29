@@ -182,7 +182,10 @@ class MailRepositoryImpl @Inject constructor(
         }
         val pending = messages.pendingNotifications()
         if (pending.isNotEmpty()) messages.markNotified(pending.map { it.msgKey })
-        return SyncSummary(pending.map { it.toDomain() }, errors)
+        // Notifications look for sign-in codes, so give them full bodies (only the newest few are shown).
+        val newest = pending.sortedByDescending { it.dateMillis }
+        val full = newest.take(30).map { it.msgKey }.let { keys -> messages.getFullByKeys(keys).associateBy { it.msgKey } }
+        return SyncSummary(newest.map { (full[it.msgKey] ?: it).toDomain() }, errors)
     }
 
     private suspend fun syncOne(account: AccountEntity, ruleList: List<SenderRule>) {
@@ -199,13 +202,14 @@ class MailRepositoryImpl @Inject constructor(
                     if (read) remoteRead += entity
                 }
             }
-            if (result.deletedRemoteIds.isNotEmpty()) messages.deleteByRemoteIds(account.id, result.deletedRemoteIds)
+            // Chunked: SQLite caps how many values one IN (...) may hold.
+            result.deletedRemoteIds.chunked(500).forEach { messages.deleteByRemoteIds(account.id, it) }
             result.readStates.forEach { (rid, read) -> messages.setReadByRemoteId(account.id, rid, read) }
             val present = result.inboxPresent
             val since = result.inboxWindowSince
             if (present != null && since != null) {
                 val gone = messages.yahooInboxRemoteIdsSince(account.id, since).filter { it !in present }
-                if (gone.isNotEmpty()) messages.archiveByRemoteIds(account.id, gone)
+                gone.chunked(500).forEach { messages.archiveByRemoteIds(account.id, it) }
             }
             val u = result.updatedAccount
             accounts.updateSyncState(
@@ -277,7 +281,7 @@ class MailRepositoryImpl @Inject constructor(
     private suspend fun enqueue(accountId: String, msgKey: String, action: String) {
         pending.deleteFor(msgKey, supersedes(action))
         pending.insert(PendingActionEntity(accountId = accountId, msgKey = msgKey, action = action, createdAt = System.currentTimeMillis()))
-        scheduler.syncNow() // network-constrained, so it runs as soon as you're back online
+        scheduler.scheduleRetry() // network-constrained, so it runs as soon as you're back online
     }
 
     override suspend fun replayPending(): Int {
@@ -386,17 +390,35 @@ class MailRepositoryImpl @Inject constructor(
         remote(a, m, if (read) A_READ else A_UNREAD)
     }
 
-    override suspend fun archive(key: String) = withAccount(key) { a, m, p ->
-        messages.setFolder(key, Folder.ARCHIVE.name)
-        messages.setSnooze(key, null)
-        remote(a, m, A_ARCHIVE)
+    override suspend fun markThreadRead(key: String) = withAccount(key) { a, m, _ ->
+        val unread = messages.threadMembers(m.threadKey).filter { !it.isRead && it.accountId == a.id }
+        if (unread.isEmpty()) return@withAccount
+        db.withTransaction { unread.forEach { messages.setRead(it.msgKey, true) } }
+        unread.forEach { remote(a, it, A_READ) }
     }
 
-    override suspend fun trash(key: String) = withAccount(key) { a, m, p ->
-        messages.setFolder(key, Folder.TRASH.name)
-        messages.setSnooze(key, null)
-        remote(a, m, A_TRASH)
-    }
+    /**
+     * Archive/trash act on the whole conversation (like Gmail), otherwise the conversation
+     * would pop straight back into the inbox showing its previous message.
+     */
+    private suspend fun moveConversation(key: String, target: Folder, action: String, include: (MessageEntity) -> Boolean) =
+        withAccount(key) { a, m, _ ->
+            val members = (messages.threadMembers(m.threadKey).filter { it.accountId == a.id && include(it) } + m).distinctBy { it.msgKey }
+            db.withTransaction {
+                members.forEach {
+                    messages.setFolder(it.msgKey, target.name)
+                    messages.setSnooze(it.msgKey, null)
+                }
+            }
+            members.filter { it.snoozedUntil != null }.forEach { scheduler.cancelSnooze(it.msgKey) }
+            members.forEach { remote(a, it, action) }
+        }
+
+    override suspend fun archive(key: String) =
+        moveConversation(key, Folder.ARCHIVE, A_ARCHIVE) { it.folder == Folder.INBOX.name }
+
+    override suspend fun trash(key: String) =
+        moveConversation(key, Folder.TRASH, A_TRASH) { it.folder != Folder.TRASH.name }
 
     override suspend fun move(key: String, target: MoveTarget) = when (target) {
         is MoveTarget.ToCategory -> messages.setCategory(key, target.category.name)

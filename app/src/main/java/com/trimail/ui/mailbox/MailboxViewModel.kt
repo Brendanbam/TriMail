@@ -98,7 +98,7 @@ class MailboxViewModel @Inject constructor(
         when (action) {
             SwipeAction.ARCHIVE -> launch("Archived") { repo.archive(m.key) }
             SwipeAction.DELETE -> launch("Moved to Trash") { repo.trash(m.key) }
-            SwipeAction.TOGGLE_READ -> launch(null) { repo.setRead(m.key, !m.isRead) }
+            SwipeAction.TOGGLE_READ -> launch(null) { if (m.isRead) repo.setRead(m.key, false) else repo.markThreadRead(m.key) }
             SwipeAction.SNOOZE -> prompt.value = PendingPrompt.Snooze(m.key)
             SwipeAction.MOVE -> prompt.value = PendingPrompt.Move(m.key)
             SwipeAction.NONE -> Unit

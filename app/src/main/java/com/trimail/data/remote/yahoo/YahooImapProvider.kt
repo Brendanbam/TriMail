@@ -55,6 +55,8 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         private const val INITIAL_INBOX = 120
         private const val INITIAL_SENT = 60
         private const val RECONCILE_WINDOW = 300
+        /** IDLE connections sit silent for minutes, so they get a long read timeout and re-IDLE every ~9 minutes. */
+        private const val IDLE_TIMEOUT_MS = 9 * 60_000
         private const val BACKFILL_PAGE = 100
         private const val BACKFILL_SCAN = 600L
         private const val BACKFILL_LIMIT = 1500
@@ -64,20 +66,20 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         )
     }
 
-    private fun imapProps() = Properties().apply {
+    private fun imapProps(readTimeoutMs: Int = 60_000) = Properties().apply {
         setProperty("mail.store.protocol", "imaps")
         setProperty("mail.imaps.host", IMAP_HOST)
         setProperty("mail.imaps.port", "993")
         setProperty("mail.imaps.ssl.enable", "true")
         setProperty("mail.imaps.ssl.checkserveridentity", "true")
         setProperty("mail.imaps.connectiontimeout", "20000")
-        setProperty("mail.imaps.timeout", "60000")
+        setProperty("mail.imaps.timeout", readTimeoutMs.toString())
         setProperty("mail.imaps.writetimeout", "60000")
         setProperty("mail.imaps.fetchsize", "1048576")
     }
 
-    fun connect(email: String, password: String): Store {
-        val store = Session.getInstance(imapProps()).getStore("imaps")
+    fun connect(email: String, password: String, readTimeoutMs: Int = 60_000): Store {
+        val store = Session.getInstance(imapProps(readTimeoutMs)).getStore("imaps")
         try {
             store.connect(IMAP_HOST, 993, email, password)
         } catch (e: AuthenticationFailedException) {
@@ -268,7 +270,8 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
     private fun readText(p: Part): String = when (val c = runCatching { p.content }.getOrNull()) {
         is String -> c
-        is InputStream -> c.use { String(it.readBytes(), Charsets.UTF_8) }
+        // Unknown/unsupported charset label: decode with the part's declared charset if Java knows it.
+        is InputStream -> c.use { String(it.readBytes(), com.trimail.data.remote.Charsets2.of(runCatching { p.contentType }.getOrNull())) }
         else -> ""
     }
 
@@ -466,8 +469,8 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         }
 
     /** Blocks in IMAP IDLE on the inbox; returns when the server reports a change or the connection drops. */
-    fun idleOnce(account: AccountEntity, onStore: (Store) -> Unit, onChange: () -> Unit) {
-        val store = connect(account.email, password(account))
+    fun idleOnce(account: AccountEntity, onStore: (Store) -> Unit, onDone: (Store) -> Unit = {}, onChange: () -> Unit) {
+        val store = connect(account.email, password(account), IDLE_TIMEOUT_MS)
         onStore(store)
         try {
             val inbox = store.getFolder(INBOX) as IMAPFolder
@@ -476,10 +479,25 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
             inbox.addMessageCountListener(object : javax.mail.event.MessageCountAdapter() {
                 override fun messagesAdded(e: javax.mail.event.MessageCountEvent?) = onChange()
             })
-            inbox.idle(true)
+            try {
+                inbox.idle(true)
+            } catch (e: javax.mail.MessagingException) {
+                // A quiet connection timing out is the normal way to refresh IDLE, not a failure.
+                if (!isTimeout(e)) throw e
+            }
             if (inbox.isOpen && inbox.messageCount != start) onChange()
         } finally {
             runCatching { store.close() }
+            onDone(store)
         }
+    }
+
+    private fun isTimeout(e: Throwable): Boolean {
+        var t: Throwable? = e
+        while (t != null) {
+            if (t is java.net.SocketTimeoutException) return true
+            t = t.cause ?: (t as? javax.mail.MessagingException)?.nextException
+        }
+        return false
     }
 }
