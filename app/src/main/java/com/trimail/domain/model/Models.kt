@@ -81,7 +81,7 @@ data class TrackedPackage(
 )
 
 /** Result of reading a carrier tracking page. */
-data class LiveCheck(val status: PackageStatus, val location: String?, val detail: String?, val checkedAt: Long)
+data class LiveCheck(val status: PackageStatus, val location: String?, val detail: String?, val checkedAt: Long, val eta: String? = null)
 
 data class Attachment(
     val id: Long,

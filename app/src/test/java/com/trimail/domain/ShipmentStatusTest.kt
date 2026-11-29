@@ -107,3 +107,37 @@ class LiveTrackingTest {
         org.junit.Assert.assertTrue(p.assumed)
     }
 }
+
+class LivePageStepperTest {
+    /** USPS in-transit page: the greyed-out step list must not count as "Delivered". */
+    @org.junit.Test fun uspsStepListIsNotDelivered() {
+        val page = """
+            USPS Tracking®
+            FAQs
+            Remove
+            Tracking Number:
+            9235990416422801242751
+            Copy
+            Add to Informed Delivery
+            Expected Delivery by
+            FRIDAY
+            4
+            December
+            2026
+            by
+            9:00pm
+            Your item arrived at our NORTHWEST ROCHESTER NY DISTRIBUTION CENTER origin facility on November 28, 2026 at 8:18 pm. The item is currently in transit to the destination.
+            Get More Out of USPS Tracking:
+            USPS Tracking Plus®
+            Delivered
+            Out for Delivery
+            Preparing for Delivery
+            On the Way
+            In Transit to Next Facility
+            November 29, 2026
+        """.trimIndent()
+        val r = com.trimail.domain.classify.ShipmentStatus.readLivePage("9235990416422801242751", page)!!
+        org.junit.Assert.assertEquals(com.trimail.domain.model.PackageStatus.IN_TRANSIT, r.status)
+        org.junit.Assert.assertEquals("Friday, December 4", r.eta)
+    }
+}

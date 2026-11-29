@@ -112,26 +112,72 @@ object ShipmentStatus {
         PackageStatus.LABEL_CREATED to Regex("(?i)^(label created.*|shipping label created.*|pre-shipment.*|shipment information sent.*|label created, not yet in system.*|we're waiting.*)$"),
     )
 
+    private val TIMESTAMP = Regex("(?i)(\\d{1,2}:\\d{2}|\\d{1,2}/\\d{1,2}|\\b(?:am|pm)\\b|\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2}\\b)")
+    private val ETA_HEAD = Regex("(?i)^(expected delivery|estimated delivery|scheduled delivery|delivery estimate)")
+
     /**
-     * Reads the visible text of a carrier's tracking page. Pages list the newest event first, so the
-     * first status line after the tracking number is the current status.
+     * Reads the visible text of a carrier's tracking page.
+     *
+     * Order of trust: (1) the carrier's status sentence ("Your item arrived at… currently in transit",
+     * "Your item was delivered…"); (2) a status line that has a scan time next to it; (3) an
+     * "Expected delivery" date (so it's still on the way). Bare step labels — the greyed-out
+     * "Delivered / Out for Delivery / On the Way" progress list — are never trusted on their own.
      */
     fun readLivePage(trackingNumber: String, pageText: String, now: Long = System.currentTimeMillis()): com.trimail.domain.model.LiveCheck? {
         if (pageText.isBlank()) return null
         val at = pageText.indexOf(trackingNumber).takeIf { it >= 0 } ?: pageText.indexOf(trackingNumber.takeLast(10)).takeIf { it >= 0 } ?: 0
         val window = pageText.substring(at, (at + 5000).coerceAtMost(pageText.length))
-        val lines = window.lines().map { it.trim() }.filter { it.isNotEmpty() && it.length < 200 }
+        val lines = window.lines().map { it.trim() }.filter { it.isNotEmpty() && it.length < 300 }
+        val eta = pageEta(lines)
+        fun cityIn(t: String) = CITY_STATE.findAll(t).firstOrNull { it.groupValues[2] in US_STATES }
+            ?.let { "${titleCase(cityName(it.groupValues[1]))}, ${it.groupValues[2]}" }
+
+        // 1. Status sentences.
+        val sentences = window.split(Regex("(?<=[.!])\\s+|\\n")).map { it.trim() }.filter { it.length in 25..300 }
+        for (sn in sentences) {
+            val st = classify(sn) ?: continue
+            if (st == PackageStatus.NONE) continue
+            return com.trimail.domain.model.LiveCheck(
+                st, cityIn(sn), tidy(sn), now, if (st == PackageStatus.DELIVERED) null else eta,
+            )
+        }
+        // 2. Status lines backed by a scan time on the same or next line.
         for ((i, line) in lines.withIndex()) {
             val st = LINE_STATUS.firstOrNull { it.second.matches(line) }?.first ?: continue
+            val next = lines.getOrNull(i + 1).orEmpty()
+            val hasDetail = line.contains(',') || line.length > 24
+            if (!TIMESTAMP.containsMatchIn(line) && !TIMESTAMP.containsMatchIn(next) && !hasDetail) continue
             val near = lines.subList(i, (i + 6).coerceAtMost(lines.size)).joinToString("\n")
-            val city = CITY_STATE.findAll(near).firstOrNull { it.groupValues[2] in US_STATES }
-                ?.let { "${titleCase(cityName(it.groupValues[1]))}, ${it.groupValues[2]}" }
-            return com.trimail.domain.model.LiveCheck(st, city, line.take(80), now)
+            return com.trimail.domain.model.LiveCheck(st, cityIn(near), tidy(line), now, if (st == PackageStatus.DELIVERED) null else eta)
         }
-        // No headline line: fall back to sentence reading ("Your item was delivered ... in CHEYENNE, WY").
-        val info = read("", window)
-        return if (info.status == PackageStatus.NONE) null
-        else com.trimail.domain.model.LiveCheck(info.status, info.location, null, now)
+        // 3. Only a delivery estimate: still on the way.
+        if (eta != null) return com.trimail.domain.model.LiveCheck(PackageStatus.IN_TRANSIT, cityIn(window), null, now, eta)
+        return null
+    }
+
+    /** "Expected Delivery by / FRIDAY / 4 / December / 2026" -> "Friday, December 4". */
+    private fun pageEta(lines: List<String>): String? {
+        val i = lines.indexOfFirst { ETA_HEAD.containsMatchIn(it) }.takeIf { it >= 0 } ?: return null
+        val chunk = lines.subList(i, (i + 6).coerceAtMost(lines.size)).joinToString(" ")
+        val day = Regex("(?i)\\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\\b").find(chunk)?.value
+        val month = Regex("(?i)\\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\b").find(chunk)
+        val num = Regex("\\b([1-9]|[12]\\d|3[01])\\b").findAll(chunk).firstOrNull { m ->
+            // the day of month, not a year or a time
+            !chunk.substring(m.range.last + 1).trimStart().startsWith(":")
+        }?.value
+        val md = Regex("\\b(\\d{1,2}/\\d{1,2})\\b").find(chunk)?.value
+        val cap = { s: String -> s.lowercase().replaceFirstChar { it.uppercase() } }
+        return when {
+            month != null && num != null -> listOfNotNull(day?.let(cap), "${cap(month.value)} $num").joinToString(", ")
+            md != null -> listOfNotNull(day?.let(cap), md).joinToString(" ")
+            day != null -> cap(day)
+            else -> null
+        }
+    }
+
+    private fun tidy(s: String): String {
+        val t = if (s == s.uppercase()) s.lowercase().replaceFirstChar { it.uppercase() } else s
+        return if (t.length <= 120) t else t.take(117).substringBeforeLast(' ') + "…"
     }
 
     // ------------------------------------------------------------------ delivery-date reasoning
@@ -206,7 +252,7 @@ object ShipmentStatus {
                 url = newest.second.url,
                 status = finalStatus,
                 location = check?.location ?: source.second.location ?: sorted.firstNotNullOfOrNull { it.second.location },
-                eta = if (finalStatus == PackageStatus.DELIVERED) null else etaItem?.second?.eta,
+                eta = if (finalStatus == PackageStatus.DELIVERED) null else check?.eta ?: etaItem?.second?.eta,
                 merchant = merchant,
                 latest = newest.first,
                 emails = sorted.map { it.first }.distinctBy { it.key },
