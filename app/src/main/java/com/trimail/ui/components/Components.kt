@@ -2,10 +2,14 @@ package com.trimail.ui.components
 
 import android.annotation.SuppressLint
 import android.content.Intent
-import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.platform.LocalDensity
+import android.widget.FrameLayout
+import android.view.View
+import android.content.Context
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -371,6 +375,33 @@ fun MoveDialog(onDismiss: () -> Unit, onPick: (MoveTarget) -> Unit) {
     )
 }
 
+/** Reports the rendered content height (px) whenever it changes — images loading, zooming, etc. */
+private class EmailWebView(context: Context, private val onHeight: (Int) -> Unit) : WebView(context) {
+    private var last = -1
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        super.onDraw(canvas)
+        val h = computeVerticalScrollRange().coerceIn(1, 200_000)
+        if (kotlin.math.abs(h - last) > 2) {
+            last = h
+            onHeight(h)
+        }
+    }
+}
+
+/**
+ * Host for the email WebView. WebView asks its parent not to intercept touches, which stops the
+ * conversation list from scrolling when your finger starts on the email; swallowing that request
+ * lets vertical drags and flings scroll the list, while sideways pans and pinch-zoom still reach the email.
+ */
+private class EmailFrame(context: Context, val web: WebView) : FrameLayout(context) {
+    init {
+        addView(web, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) = Unit
+}
+
 /** What remote content an email may load. */
 enum class ImagePolicy { ALLOW_ALL, BLOCK_TRACKERS, BLOCK_ALL }
 
@@ -417,16 +448,23 @@ fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modi
     val doc = remember(body) {
         """<!doctype html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>body{margin:0;padding:4px;word-wrap:break-word;overflow-wrap:anywhere;font-family:sans-serif;color:#202124;background:#fff}
+        <style>html,body{height:auto!important;min-height:0!important;overflow:visible!important}
+        body{margin:0;padding:4px;word-wrap:break-word;overflow-wrap:anywhere;font-family:sans-serif;color:#202124;background:#fff}
         img{max-width:100%!important;height:auto!important} table{max-width:100%!important} pre{white-space:pre-wrap}</style>
         </head><body>$body</body></html>"""
     }
+    val density = LocalDensity.current
+    // The email is exactly as tall as its content, so it never scrolls inside itself;
+    // the conversation list does all the vertical scrolling and flinging.
+    var contentPx by remember(doc) { mutableIntStateOf(0) }
+    val height = with(density) { if (contentPx > 0) contentPx.toDp() else 120.dp }
     Surface(color = Color.White, shape = RoundedCornerShape(12.dp), modifier = modifier.fillMaxWidth()) {
         AndroidView(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().height(height),
             factory = { ctx ->
-                WebView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                EmailFrame(ctx, EmailWebView(ctx) { contentPx = it }.apply {
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    isVerticalScrollBarEnabled = false
                     settings.javaScriptEnabled = false
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
@@ -435,11 +473,11 @@ fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modi
                     settings.useWideViewPort = true
                     settings.builtInZoomControls = true
                     settings.displayZoomControls = false
-                    isVerticalScrollBarEnabled = false
                     webViewClient = SandboxClient(policy)
-                }
+                })
             },
-            update = { wv ->
+            update = { frame ->
+                val wv = frame.web
                 val client = wv.webViewClient as? SandboxClient
                 val tag = "${doc.hashCode()}_$policy"
                 if (wv.tag != tag) {
