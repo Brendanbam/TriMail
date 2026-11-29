@@ -65,7 +65,7 @@ private val Obsidian = DeckColors(
     elevated = Color(0xFF1A2030),
     border = Color.White.copy(alpha = 0.08f),
     textMuted = Color(0xFF8B93A7),
-    glass = Color(0xFF1A2030).copy(alpha = 0.86f),
+    glass = Color(0xFF1A2030).copy(alpha = 0.97f),
 )
 
 private val WarmPaper = DeckColors(
@@ -75,7 +75,7 @@ private val WarmPaper = DeckColors(
     elevated = Color(0xFFEDE8DD),
     border = Color.Black.copy(alpha = 0.08f),
     textMuted = Color(0xFF6B6558),
-    glass = Color(0xFFFFFDF9).copy(alpha = 0.90f),
+    glass = Color(0xFFFFFDF9).copy(alpha = 0.97f),
 )
 
 val LocalDeck = staticCompositionLocalOf { Obsidian }

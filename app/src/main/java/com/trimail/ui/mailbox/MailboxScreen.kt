@@ -415,22 +415,50 @@ private fun TriStream(
             }
         }
     } else {
-        val pager = rememberPagerState(pageCount = { accounts.size })
+        // Page 0 = "All" (every account mixed, newest first); pages 1..n = one account each.
+        val pager = rememberPagerState(pageCount = { accounts.size + 1 })
         val scope = rememberCoroutineScope()
+        val totalUnread = unread.values.sum()
         Column(Modifier.fillMaxSize()) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                item(key = "all") {
+                    val selected = pager.currentPage == 0
+                    Row(
+                        Modifier
+                            .clip(Deck.pillShape)
+                            .then(
+                                if (selected) Modifier.background(Deck.brandGradient)
+                                else Modifier.background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                            )
+                            .clickable { scope.launch { pager.animateScrollToPage(0) } }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "All", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
+                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (totalUnread > 0) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                totalUnread.toString(), style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) Color.White else Deck.colors.textMuted,
+                            )
+                        }
+                    }
+                }
                 items(accounts.size) { i ->
                     val a = accounts[i]
                     val c = AccountColors.of(a.colorIndex)
-                    val selected = pager.currentPage == i
+                    val selected = pager.currentPage == i + 1
                     Row(
                         Modifier
                             .clip(Deck.pillShape)
                             .background(if (selected) c else c.copy(alpha = 0.12f))
-                            .clickable { scope.launch { pager.animateScrollToPage(i) } }
+                            .clickable { scope.launch { pager.animateScrollToPage(i + 1) } }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -447,10 +475,42 @@ private fun TriStream(
                 }
             }
             HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 12.dp), pageSpacing = 12.dp) { page ->
-                val a = accounts[page]
-                StreamColumn(a, byAccount[a.id].orEmpty(), unread[a.id] ?: 0, env, Modifier.fillMaxSize(), showHeader = false)
+                if (page == 0) {
+                    AllStream(messages, accounts.size, totalUnread, env)
+                } else {
+                    val a = accounts[page - 1]
+                    StreamColumn(a, byAccount[a.id].orEmpty(), unread[a.id] ?: 0, env, Modifier.fillMaxSize(), showHeader = false)
+                }
             }
         }
+    }
+}
+
+/** Every account's mail in one list, newest first; cards keep their account-coloured stripe and badge. */
+@Composable
+private fun AllStream(messages: List<EmailMessage>, accountCount: Int, unread: Int, env: RowEnv) {
+    val deck = Deck.colors
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 120.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(key = "all_sub") {
+            Text(
+                "All $accountCount accounts · ${messages.size} conversations · $unread unread",
+                style = MaterialTheme.typography.labelSmall, color = deck.textMuted,
+                modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+            )
+        }
+        if (messages.isEmpty()) {
+            item(key = "all_empty") {
+                DeckCard(contentPadding = 20.dp, modifier = Modifier.fillMaxWidth()) {
+                    Text("All clear ✨", fontWeight = FontWeight.SemiBold)
+                    Text("Nothing here across your accounts.", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                }
+            }
+        }
+        items(messages, key = { it.key }) { m -> DeckMessage(m, env) }
     }
 }
 
