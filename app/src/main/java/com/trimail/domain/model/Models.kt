@@ -35,7 +35,44 @@ enum class Mailbox(val title: String) {
     TRASH("Trash"),
 }
 
-data class TrackingInfo(val carrier: String, val number: String, val url: String)
+/** Where a package is in its journey, read from the shipping emails. [step] drives the progress bar. */
+enum class PackageStatus(val label: String, val step: Int) {
+    LABEL_CREATED("Label created", 0),
+    IN_TRANSIT("In transit", 1),
+    OUT_FOR_DELIVERY("Out for delivery", 2),
+    DELIVERED("Delivered", 3),
+    EXCEPTION("Delivery issue", 1),
+    /** Looked, found nothing that says where it is. */
+    NONE("Status unknown", -1),
+}
+
+/**
+ * A tracking number found in an email, plus what that email said about it.
+ * [status] is null for rows saved before status reading existed (they get re-read once).
+ */
+data class TrackingInfo(
+    val carrier: String,
+    val number: String,
+    val url: String,
+    val status: PackageStatus? = null,
+    val location: String? = null,
+    val eta: String? = null,
+)
+
+/** One package across all of its emails (order confirmation, shipped, out for delivery, delivered…). */
+data class TrackedPackage(
+    val number: String,
+    val carrier: String,
+    val url: String,
+    val status: PackageStatus,
+    val location: String?,
+    val eta: String?,
+    val merchant: String,
+    val latest: EmailMessage,
+    val emails: List<EmailMessage>,
+    /** Delivered, or no news for weeks — shown in the "Delivered & older" section. */
+    val settled: Boolean,
+)
 
 data class Attachment(
     val id: Long,

@@ -31,6 +31,7 @@ import com.trimail.domain.classify.ClassifierInput
 import com.trimail.domain.classify.PackageBillExtractor
 import com.trimail.domain.classify.RulesEngine
 import com.trimail.domain.classify.SmartCategorizer
+import com.trimail.domain.classify.ShipmentStatus as ShipmentStatusReader
 import com.trimail.domain.classify.UnsubscribeParser
 import com.trimail.domain.model.AccountType
 import com.trimail.domain.model.Attachment
@@ -399,6 +400,29 @@ class MailRepositoryImpl @Inject constructor(
         if (m.isRead == read) return@withAccount
         messages.setRead(key, read)
         remote(a, m, if (read) A_READ else A_UNREAD)
+    }
+
+    override suspend fun refreshPackageStatuses(): Int = withContext(Dispatchers.IO) {
+        val stale = messages.trackedRows().filter { r -> PackageBillExtractor.decodeTracking(r.tracking).any { it.status == null } }
+        var n = 0
+        stale.map { it.msgKey }.chunked(40).forEach { keys ->
+            val full = messages.getFullByKeys(keys)
+            db.withTransaction {
+                for (m in full) {
+                    val text = m.bodyText.ifBlank { m.bodyHtml?.let { HtmlText.toPlain(it) }.orEmpty() }
+                    val fresh = PackageBillExtractor.tracking(m.subject, text)
+                    // Keep the numbers we had; just add what the email says about them.
+                    val old = PackageBillExtractor.decodeTracking(m.tracking)
+                    val merged = old.map { o ->
+                        fresh.firstOrNull { it.number == o.number }
+                            ?: o.copy(status = ShipmentStatusReader.read(m.subject, text).status)
+                    }
+                    messages.setTracking(m.msgKey, PackageBillExtractor.encodeTracking(merged))
+                    n++
+                }
+            }
+        }
+        n
     }
 
     override suspend fun markThreadRead(key: String) = withAccount(key) { a, m, _ ->

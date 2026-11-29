@@ -2,6 +2,25 @@ package com.trimail.ui.tracker
 
 import android.content.Intent
 import android.net.Uri
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import com.trimail.ui.components.StatusPill
+import com.trimail.domain.model.TrackedPackage
+import com.trimail.domain.model.PackageStatus
+import com.trimail.domain.classify.ShipmentStatus
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -62,8 +81,18 @@ import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 
 @HiltViewModel
-class TrackerViewModel @Inject constructor(repo: MailRepository, accounts: AccountRepository) : ViewModel() {
-    val packages = repo.observePackages().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+class TrackerViewModel @Inject constructor(private val repo: MailRepository, accounts: AccountRepository) : ViewModel() {
+    /** One entry per tracking number, built from every email that mentions it. */
+    val packages = repo.observePackages()
+        .map { ShipmentStatus.group(it) }
+        .flowOn(kotlinx.coroutines.Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        // Package emails saved before delivery status existed get read once.
+        viewModelScope.launch { runCatching { repo.refreshPackageStatuses() } }
+    }
+
     val bills = repo.observeBills().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val accounts = accounts.observeAccounts().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 }
@@ -83,11 +112,20 @@ fun TrackerScreen(onBack: () -> Unit, onOpenThread: (String) -> Unit, vm: Tracke
         topBar = { DeckTopBar("Packages & Bills", onBack) },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
+            val active = packages.count { !it.settled }
             Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillButton("Packages · ${packages.size}", { tab = 0 }, icon = Icons.Default.LocalShipping, color = Category.RECEIPTS.color(), filled = tab == 0)
+                PillButton(if (active > 0) "Packages · $active on the way" else "Packages · ${packages.size}", { tab = 0 }, icon = Icons.Default.LocalShipping, color = Category.RECEIPTS.color(), filled = tab == 0)
                 PillButton("Bills · ${bills.size}", { tab = 1 }, icon = Icons.Default.Payments, color = Category.BILLS.color(), filled = tab == 1)
             }
-            val list = if (tab == 0) packages else bills
+            if (tab == 0) {
+                if (packages.isEmpty()) {
+                    EmptyState("No tracking numbers found yet", "TriMail scans shipping emails from all accounts automatically.") {}
+                } else {
+                    PackageList(packages, map, onOpenThread)
+                }
+                return@Column
+            }
+            val list = bills
             if (list.isEmpty()) {
                 EmptyState(
                     if (tab == 0) "No tracking numbers found yet" else "No bills found yet",
@@ -149,5 +187,144 @@ private fun Fact(label: String, value: String, tint: androidx.compose.ui.graphic
     Column {
         Text(label.uppercase(), style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted)
         Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = tint)
+    }
+}
+
+// ---------------------------------------------------------------- packages
+
+private fun PackageStatus.color(): Color = when (this) {
+    PackageStatus.DELIVERED -> Color(0xFF10B981)
+    PackageStatus.OUT_FOR_DELIVERY -> Color(0xFFF59E0B)
+    PackageStatus.IN_TRANSIT -> Color(0xFF3B82F6)
+    PackageStatus.EXCEPTION -> Color(0xFFEF4444)
+    PackageStatus.LABEL_CREATED -> Color(0xFF8B5CF6)
+    PackageStatus.NONE -> Color(0xFF8B93A7)
+}
+
+private fun PackageStatus.icon(): ImageVector = when (this) {
+    PackageStatus.DELIVERED -> Icons.Default.CheckCircle
+    PackageStatus.OUT_FOR_DELIVERY -> Icons.Default.LocalShipping
+    PackageStatus.IN_TRANSIT -> Icons.Default.LocalShipping
+    PackageStatus.EXCEPTION -> Icons.Default.Warning
+    PackageStatus.LABEL_CREATED -> Icons.Default.Inventory2
+    PackageStatus.NONE -> Icons.AutoMirrored.Filled.HelpOutline
+}
+
+@Composable
+private fun PackageList(
+    packages: List<TrackedPackage>,
+    accounts: Map<String, com.trimail.domain.model.MailAccount>,
+    onOpenThread: (String) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val active = packages.filter { !it.settled }
+    val settled = packages.filter { it.settled }
+    var showAll by remember { mutableStateOf(false) }
+    val shownSettled = if (showAll) settled else settled.take(15)
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (active.isNotEmpty()) {
+            item(key = "h_active") { SectionHeader("On the way", active.size) }
+            items(active, key = { "a_" + it.number }) { p ->
+                PackageCard(p, accounts[p.latest.accountId], ctx, onOpenThread)
+            }
+        }
+        if (settled.isNotEmpty()) {
+            item(key = "h_settled") { SectionHeader("Delivered & older", settled.size) }
+            items(shownSettled, key = { "s_" + it.number }) { p ->
+                PackageCard(p, accounts[p.latest.accountId], ctx, onOpenThread)
+            }
+            if (!showAll && settled.size > shownSettled.size) {
+                item(key = "more") {
+                    PillButton("Show ${settled.size - shownSettled.size} more", { showAll = true }, color = Deck.colors.textMuted)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, count: Int) {
+    Text(
+        "${title.uppercase()} · $count",
+        style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Deck.colors.textMuted,
+        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+    )
+}
+
+@Composable
+private fun PackageCard(
+    p: TrackedPackage,
+    account: com.trimail.domain.model.MailAccount?,
+    ctx: android.content.Context,
+    onOpenThread: (String) -> Unit,
+) {
+    val tint = p.status.color()
+    val trackTitle = "${p.carrier} · ${p.number.takeLast(8)}"
+    DeckCard(tint = if (p.settled) null else tint, modifier = Modifier.fillMaxWidth(), onClick = { TrackActivity.open(ctx, p.url, trackTitle) }) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatusPill(p.status.label, tint, icon = p.status.icon())
+            AccountBadge(account)
+            Spacer(Modifier.weight(1f))
+            Text(relativeTime(p.latest.dateMillis), style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted)
+        }
+        Text(
+            p.merchant, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp),
+        )
+        Text(
+            p.latest.subject, style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (p.status != PackageStatus.NONE && p.status != PackageStatus.EXCEPTION) {
+            Spacer(Modifier.height(10.dp))
+            JourneyBar(p.status.step, tint)
+        }
+        val where = listOfNotNull(
+            p.location?.let { "📍 $it" },
+            p.eta?.let { "Arriving $it" },
+        )
+        if (where.isNotEmpty()) {
+            Text(
+                where.joinToString("   "), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PillButton("Track live", { TrackActivity.open(ctx, p.url, trackTitle) }, icon = Icons.Default.LocalShipping, color = tint, filled = true)
+            PillButton(
+                if (p.emails.size == 1) "Email" else "${p.emails.size} emails",
+                { onOpenThread(p.latest.key) }, icon = Icons.Default.Email, color = Deck.colors.textMuted,
+            )
+        }
+        Text(
+            "${p.carrier} · ${p.number}", style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+}
+
+/** Label created → Shipped → Out for delivery → Delivered. */
+@Composable
+private fun JourneyBar(step: Int, tint: Color) {
+    val labels = listOf("Label", "Shipped", "Out", "Delivered")
+    Column {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            labels.indices.forEach { i ->
+                Box(
+                    Modifier.weight(1f).height(5.dp).clip(RoundedCornerShape(3.dp))
+                        .background(if (i <= step) tint else Deck.colors.textMuted.copy(alpha = 0.2f))
+                )
+            }
+        }
+        Row(Modifier.padding(top = 3.dp)) {
+            labels.forEachIndexed { i, l ->
+                Text(
+                    l, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
+                    color = if (i <= step) tint else Deck.colors.textMuted,
+                    fontWeight = if (i == step) FontWeight.Bold else FontWeight.Normal,
+                )
+            }
+        }
     }
 }

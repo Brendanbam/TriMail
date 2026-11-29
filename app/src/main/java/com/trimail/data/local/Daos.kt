@@ -9,6 +9,8 @@ import androidx.room.Update
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
+data class KeyTracking(val msgKey: String, val tracking: String?)
+
 @Dao
 abstract class MessageDao {
 
@@ -355,6 +357,12 @@ abstract class MessageDao {
 
     @Query("UPDATE messages SET folder = :folder WHERE accountId = :accountId AND remoteId = :remoteId AND (:onlyFrom IS NULL OR folder = :onlyFrom)")
     abstract suspend fun moveByRemoteId(accountId: String, remoteId: String, folder: String, onlyFrom: String?)
+
+    @Query("SELECT msgKey, tracking FROM messages WHERE tracking IS NOT NULL")
+    abstract suspend fun trackedRows(): List<KeyTracking>
+
+    @Query("UPDATE messages SET tracking = :tracking WHERE msgKey = :key")
+    abstract suspend fun setTracking(key: String, tracking: String?)
 
     @Query("UPDATE messages SET snoozedUntil = :until WHERE msgKey = :key")
     abstract suspend fun setSnooze(key: String, until: Long?)

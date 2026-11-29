@@ -363,7 +363,12 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                         Spacer(Modifier.height(10.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             tracking.forEach { t ->
-                                PillButton("${t.carrier} · ${t.number}", { openUrl(t.url) }, color = Category.RECEIPTS.color())
+                                val label = listOfNotNull(t.status?.takeIf { it != com.trimail.domain.model.PackageStatus.NONE }?.label, t.carrier).joinToString(" · ")
+                                PillButton(
+                                    "$label · ${t.number.takeLast(8)}",
+                                    { com.trimail.ui.tracker.TrackActivity.open(ctx, t.url, "${t.carrier} · ${t.number.takeLast(8)}") },
+                                    color = Category.RECEIPTS.color(),
+                                )
                             }
                         }
                     }

@@ -35,6 +35,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.tracker.TrackActivity"
+            android:exported="false"
+            android:theme="@style/Theme.TriMail" />
+
         <receiver
             android:name=".sync.NotificationActionReceiver"
             android:exported="false" />

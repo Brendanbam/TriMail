@@ -37,6 +37,8 @@ interface MailRepository {
     suspend fun setRead(key: String, read: Boolean)
     /** Marks every unread message in the conversation as read (opening or swiping a conversation). */
     suspend fun markThreadRead(key: String)
+    /** Re-reads package emails saved before delivery status existed (one time, quick). Returns rows updated. */
+    suspend fun refreshPackageStatuses(): Int
     suspend fun archive(key: String)
     suspend fun trash(key: String)
     suspend fun move(key: String, target: MoveTarget)

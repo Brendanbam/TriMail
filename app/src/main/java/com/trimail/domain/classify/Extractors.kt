@@ -1,5 +1,6 @@
 package com.trimail.domain.classify
 
+import com.trimail.domain.model.PackageStatus
 import com.trimail.domain.model.TrackingInfo
 import com.trimail.domain.model.RuleMatch
 import com.trimail.domain.model.SenderRule
@@ -42,16 +43,29 @@ object PackageBillExtractor {
                 if (n !in found) found[n] = TrackingInfo(p.carrier, n, p.url(n))
             }
         }
-        return found.values.take(5)
+        if (found.isEmpty()) return emptyList()
+        val info = ShipmentStatus.read(subject, body)
+        return found.values.take(5).map { it.copy(status = info.status, location = info.location, eta = info.eta) }
     }
 
+    private fun clean(s: String?) = s?.replace(Regex("[|;]"), " ")?.trim().orEmpty()
+
+    /** carrier|number|url|status|location|eta  (older rows have only the first three). */
     fun encodeTracking(list: List<TrackingInfo>): String? =
-        if (list.isEmpty()) null else list.joinToString(";") { "${it.carrier}|${it.number}|${it.url}" }
+        if (list.isEmpty()) null else list.joinToString(";") {
+            "${it.carrier}|${it.number}|${it.url}|${it.status?.name.orEmpty()}|${clean(it.location)}|${clean(it.eta)}"
+        }
 
     fun decodeTracking(raw: String?): List<TrackingInfo> =
         raw?.split(";")?.mapNotNull { e ->
-            val p = e.split("|", limit = 3)
-            if (p.size == 3) TrackingInfo(p[0], p[1], p[2]) else null
+            val p = e.split("|")
+            if (p.size < 3) return@mapNotNull null
+            TrackingInfo(
+                p[0], p[1], p[2],
+                status = p.getOrNull(3)?.takeIf { it.isNotEmpty() }?.let { runCatching { PackageStatus.valueOf(it) }.getOrNull() },
+                location = p.getOrNull(4)?.takeIf { it.isNotBlank() },
+                eta = p.getOrNull(5)?.takeIf { it.isNotBlank() },
+            )
         }.orEmpty()
 
     private const val MONTH = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?"
