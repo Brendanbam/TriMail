@@ -20,6 +20,22 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug testDebugUnitTest 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
+      - name: Print Room schema for migrated tables
+        if: always()
+        run: |
+          f=app/schemas/com.trimail.data.local.TriMailDatabase/2.json
+          python3 - "$f" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))["database"]
+          for e in d["entities"]:
+              if e["tableName"] in ("accounts", "pending_actions"):
+                  print("SCHEMA", e["tableName"], e["createSql"])
+                  for i in e.get("indices", []):
+                      print("INDEX", i["createSql"])
+                  for f in e["fields"]:
+                      if "defaultValue" in f:
+                          print("DEFAULT", e["tableName"], f["columnName"], f["defaultValue"])
+          PY
       - name: Upload Room schema
         if: always()
         uses: actions/upload-artifact@v7
