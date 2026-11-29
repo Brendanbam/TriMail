@@ -155,6 +155,12 @@ enum class ImageMode(val title: String, val description: String) {
     BLOCK("Always block", "Block remote images until you tap Show images"),
 }
 
+enum class NotifyMode(val title: String, val description: String) {
+    IMPORTANT("Important only", "Sign-in codes, security alerts, people writing to you, package deliveries and bills due. Everything else arrives silently."),
+    ALL("All new mail", "Every new email in your inboxes (muted senders excepted)."),
+    OFF("Off", "No email notifications. Account problems are still reported."),
+}
+
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
@@ -163,10 +169,12 @@ data class AppSettings(
     val swipeRight: SwipeAction = SwipeAction.TOGGLE_READ,
     val imageMode: ImageMode = ImageMode.SMART,
     val imapIdle: Boolean = false,
-    val notifications: Boolean = true,
+    val notifyMode: NotifyMode = NotifyMode.IMPORTANT,
     val autoClean: AutoCleanSettings = AutoCleanSettings(),
     val lastAutoClean: Long = 0,
-)
+) {
+    val notifications: Boolean get() = notifyMode != NotifyMode.OFF
+}
 
 enum class CleanAction(val title: String) { ARCHIVE("Archive"), TRASH("Move to Trash") }
 

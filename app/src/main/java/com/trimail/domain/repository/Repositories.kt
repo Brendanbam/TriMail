@@ -90,7 +90,7 @@ interface SettingsRepository {
     suspend fun setSwipeRight(action: SwipeAction)
     suspend fun setImageMode(mode: com.trimail.domain.model.ImageMode)
     suspend fun setImapIdle(enabled: Boolean)
-    suspend fun setNotifications(enabled: Boolean)
+    suspend fun setNotifyMode(mode: com.trimail.domain.model.NotifyMode)
     suspend fun setAutoClean(settings: AutoCleanSettings)
     suspend fun setLastAutoClean(millis: Long)
 }

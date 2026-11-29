@@ -36,6 +36,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
 
     companion object {
         const val CHANNEL_MAIL = "mail"
+        const val CHANNEL_CODES = "codes"
         const val CHANNEL_SYSTEM = "system"
         const val CHANNEL_SYNC = "sync_service"
         const val CHANNEL_CLEAN = "auto_clean"
@@ -57,6 +58,12 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val mgr = context.getSystemService(NotificationManager::class.java)
         mgr.createNotificationChannel(NotificationChannel(CHANNEL_MAIL, "New mail", NotificationManager.IMPORTANCE_DEFAULT))
+        // Codes expire in minutes, so they pop up on screen.
+        mgr.createNotificationChannel(
+            NotificationChannel(CHANNEL_CODES, "Sign-in codes", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "One-time passcodes and verification codes, with a Copy button"
+            }
+        )
         mgr.createNotificationChannel(NotificationChannel(CHANNEL_SYSTEM, "Account alerts", NotificationManager.IMPORTANCE_DEFAULT))
         mgr.createNotificationChannel(NotificationChannel(CHANNEL_SYNC, "Push sync (Yahoo IDLE)", NotificationManager.IMPORTANCE_MIN))
         mgr.createNotificationChannel(NotificationChannel(CHANNEL_CLEAN, "Auto-Clean summaries", NotificationManager.IMPORTANCE_LOW))
@@ -77,7 +84,8 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
             list.take(8).forEach { m ->
                 val id = m.key.hashCode()
                 val code = com.trimail.domain.util.OtpExtractor.find(m.subject, m.bodyText.ifBlank { m.snippet })
-                val b = NotificationCompat.Builder(context, CHANNEL_MAIL)
+                val why = com.trimail.domain.classify.NotifyFilter.reason(m)
+                val b = NotificationCompat.Builder(context, if (code != null) CHANNEL_CODES else CHANNEL_MAIL)
                     .setSmallIcon(R.drawable.ic_notification)
                     .setColor(color)
                     .setContentTitle(if (snoozed) "⏰ ${m.displayFrom}" else m.displayFrom)
@@ -85,7 +93,8 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                     .setStyle(NotificationCompat.BigTextStyle().bigText(
                         (if (code != null) "Code: $code\n" else "") + "${m.subject}\n${m.snippet}"
                     ))
-                    .setSubText(label)
+                    .setSubText(listOfNotNull(label, why?.label).joinToString(" · "))
+                    .setPriority(if (code != null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
                     .setWhen(m.dateMillis)
                     .setGroup(group)
                     .setAutoCancel(true)

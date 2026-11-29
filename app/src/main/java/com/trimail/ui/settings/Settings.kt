@@ -83,7 +83,11 @@ fun SettingsScreen(onBack: () -> Unit, onNavigate: (String) -> Unit, vm: Setting
             )
 
             Section("Sync & notifications")
-            Toggle("Notifications", "Grouped per account with Mark read / Archive / Reply", s.notifications) { v -> vm.set { setNotifications(v) } }
+            Choice("Notify me about", com.trimail.domain.model.NotifyMode.entries, s.notifyMode, { it.title }) { m -> vm.set { setNotifyMode(m) } }
+            Text(
+                s.notifyMode.description, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp),
+            )
             Toggle(
                 "Yahoo push (IMAP IDLE)",
                 "Near-instant Yahoo delivery using a low-priority foreground service. Gmail syncs every 15 minutes.",

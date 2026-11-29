@@ -102,7 +102,13 @@ class SyncCoordinator @Inject constructor(
         val summary = repo.syncAll()
         val accountList = accounts.getAccounts()
         val s = settings.current()
-        if (s.notifications) notifier.notifyNew(summary.newMessages, accountList)
+        when (s.notifyMode) {
+            com.trimail.domain.model.NotifyMode.ALL -> notifier.notifyNew(summary.newMessages, accountList)
+            com.trimail.domain.model.NotifyMode.IMPORTANT -> notifier.notifyNew(
+                summary.newMessages.filter { com.trimail.domain.classify.NotifyFilter.reason(it) != null }, accountList,
+            )
+            com.trimail.domain.model.NotifyMode.OFF -> Unit
+        }
         accountList.filter { it.needsReauth }.forEach { notifier.notifyReauth(it) }
         runCatching { maybeAutoClean() }
         widget.refresh(syncFinished = true)
@@ -118,7 +124,8 @@ class SyncCoordinator @Inject constructor(
         val plan = repo.planAutoClean(s.autoClean)
         val cleaned = repo.executeAutoClean(plan)
         settings.setLastAutoClean(now)
-        if (cleaned > 0 && s.notifications) notifier.notifyCleaned(cleaned, plan.byCategory)
+        // A tidy-up summary isn't worth interrupting for in "Important only" mode.
+        if (cleaned > 0 && s.notifyMode == com.trimail.domain.model.NotifyMode.ALL) notifier.notifyCleaned(cleaned, plan.byCategory)
     }
 
     private val backfillMutex = Mutex()

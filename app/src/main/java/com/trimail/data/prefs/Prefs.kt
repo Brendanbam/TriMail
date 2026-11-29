@@ -21,6 +21,7 @@ import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.CleanAction
 import com.trimail.domain.model.ImageMode
+import com.trimail.domain.model.NotifyMode
 import com.trimail.domain.model.SwipeAction
 import com.trimail.domain.model.ThemeMode
 import com.trimail.domain.repository.SettingsRepository
@@ -45,6 +46,7 @@ class SettingsRepositoryImpl @Inject constructor(
         val imageMode = stringPreferencesKey("image_mode")
         val idle = booleanPreferencesKey("imap_idle")
         val notif = booleanPreferencesKey("notifications")
+        val notifyMode = stringPreferencesKey("notify_mode")
         val acOn = booleanPreferencesKey("ac_enabled")
         val acPromo = intPreferencesKey("ac_promo_days")
         val acReceipt = intPreferencesKey("ac_receipt_days")
@@ -65,7 +67,9 @@ class SettingsRepositoryImpl @Inject constructor(
             swipeRight = p[K.swipeR]?.let { runCatching { SwipeAction.valueOf(it) }.getOrNull() } ?: defaults.swipeRight,
             imageMode = p[K.imageMode]?.let { runCatching { ImageMode.valueOf(it) }.getOrNull() } ?: defaults.imageMode,
             imapIdle = p[K.idle] ?: defaults.imapIdle,
-            notifications = p[K.notif] ?: defaults.notifications,
+            // Older versions only had an on/off switch; "off" carries over.
+            notifyMode = p[K.notifyMode]?.let { runCatching { NotifyMode.valueOf(it) }.getOrNull() }
+                ?: if (p[K.notif] == false) NotifyMode.OFF else defaults.notifyMode,
             autoClean = AutoCleanSettings(
                 enabled = p[K.acOn] ?: false,
                 promoDays = p[K.acPromo] ?: 7,
@@ -86,7 +90,7 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun setSwipeRight(action: SwipeAction) { store.edit { it[K.swipeR] = action.name } }
     override suspend fun setImageMode(mode: ImageMode) { store.edit { it[K.imageMode] = mode.name } }
     override suspend fun setImapIdle(enabled: Boolean) { store.edit { it[K.idle] = enabled } }
-    override suspend fun setNotifications(enabled: Boolean) { store.edit { it[K.notif] = enabled } }
+    override suspend fun setNotifyMode(mode: NotifyMode) { store.edit { it[K.notifyMode] = mode.name } }
     override suspend fun setAutoClean(settings: AutoCleanSettings) {
         store.edit {
             it[K.acOn] = settings.enabled
