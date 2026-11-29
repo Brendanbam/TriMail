@@ -2,4 +2,5 @@
     <color name="widget_surface">#FF121621</color>
     <color name="widget_border">#14FFFFFF</color>
     <color name="widget_icon">#FFE7EAF2</color>
+    <color name="widget_fab">#FF1A2030</color>
 </resources>

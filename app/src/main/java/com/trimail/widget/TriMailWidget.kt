@@ -9,6 +9,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.unit.ColorProvider as FixedColor
+import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.action.ActionCallback
+import androidx.glance.action.ActionParameters
+import androidx.glance.Image
 import androidx.glance.ImageProvider
 import androidx.glance.LocalContext
 import androidx.glance.action.clickable
@@ -86,7 +91,8 @@ class TriMailWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val rows = load(context)
-        provideContent { Content(rows) }
+        val syncing = WidgetSyncState.isSyncing(context)
+        provideContent { Content(rows, syncing) }
     }
 
     private suspend fun load(context: Context): List<MessageRow> {
@@ -102,7 +108,7 @@ class TriMailWidget : GlanceAppWidget() {
     }
 
     @Composable
-    private fun Content(rows: List<MessageRow>) {
+    private fun Content(rows: List<MessageRow>, syncing: Boolean) {
         val context = LocalContext.current
         Box(
             GlanceModifier
@@ -110,6 +116,7 @@ class TriMailWidget : GlanceAppWidget() {
                 .background(ImageProvider(R.drawable.widget_background))
                 .cornerRadius(24.dp)
                 .padding(8.dp),
+            contentAlignment = Alignment.BottomEnd,
         ) {
             if (rows.isEmpty()) {
                 Box(
@@ -121,6 +128,30 @@ class TriMailWidget : GlanceAppWidget() {
             } else {
                 LazyColumn(GlanceModifier.fillMaxSize()) {
                     items(rows, itemId = { it.id }) { m -> MessageItem(m, context) }
+                    // Room at the end so the last email can scroll clear of the corner buttons.
+                    item(itemId = Long.MIN_VALUE) { Spacer(GlanceModifier.height(48.dp)) }
+                }
+            }
+            // Floating corner buttons: open TriMail, and sync now.
+            Row(GlanceModifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    GlanceModifier.size(40.dp).background(ImageProvider(R.drawable.widget_brand)).cornerRadius(20.dp)
+                        .clickable(actionStartActivity(openApp(context))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("3M", style = TextStyle(color = FixedColor(Color.White), fontWeight = FontWeight.Bold, fontSize = 12.sp))
+                }
+                Spacer(GlanceModifier.width(8.dp))
+                Box(
+                    GlanceModifier.size(40.dp).background(ImageProvider(R.drawable.widget_fab)).cornerRadius(20.dp)
+                        .clickable(actionRunCallback<RefreshAction>()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        ImageProvider(if (syncing) R.drawable.ic_widget_syncing else R.drawable.ic_widget_refresh),
+                        if (syncing) "Syncing" else "Sync now",
+                        GlanceModifier.size(20.dp),
+                    )
                 }
             }
         }
@@ -180,6 +211,32 @@ private fun openThread(context: Context, key: String) = openApp(context)
     .setData(Uri.parse("trimail://thread/" + Uri.encode(key))) // unique per message so each row gets its own tap target
     .putExtra(NotificationHelper.OPEN_KEY, key)
 
+/** "Syncing…" flag shown on the widget's refresh button; expires on its own in case a sync never reports back. */
+object WidgetSyncState {
+    private const val PREFS = "trimail_widget"
+    private const val KEY = "syncing_since"
+    private const val MAX_MS = 90_000L
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun start(context: Context) = prefs(context).edit().putLong(KEY, System.currentTimeMillis()).apply()
+    fun finish(context: Context) = prefs(context).edit().remove(KEY).apply()
+    fun isSyncing(context: Context): Boolean {
+        val since = prefs(context).getLong(KEY, 0L)
+        return since > 0 && System.currentTimeMillis() - since < MAX_MS
+    }
+}
+
+/** Widget refresh button: shows the hourglass, then starts a sync; the sync redraws the widget when it's done. */
+class RefreshAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val ep = EntryPointAccessors.fromApplication(context.applicationContext, WidgetEntryPoint::class.java)
+        WidgetSyncState.start(context)
+        TriMailWidget().update(context, glanceId)
+        ep.scheduler().syncNow()
+    }
+}
+
 class TriMailWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TriMailWidget()
 }
@@ -188,7 +245,9 @@ class TriMailWidgetReceiver : GlanceAppWidgetReceiver() {
 @Singleton
 class WidgetUpdater @Inject constructor(@ApplicationContext private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    fun refresh() {
+    /** Redraws widgets; pass syncFinished = true at the end of a sync to clear the refresh button's hourglass. */
+    fun refresh(syncFinished: Boolean = false) {
+        if (syncFinished) WidgetSyncState.finish(context)
         scope.launch { runCatching { TriMailWidget().updateAll(context) } }
     }
 }

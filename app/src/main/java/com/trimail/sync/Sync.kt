@@ -84,7 +84,7 @@ class SyncCoordinator @Inject constructor(
         if (s.notifications) notifier.notifyNew(summary.newMessages, accountList)
         accountList.filter { it.needsReauth }.forEach { notifier.notifyReauth(it) }
         runCatching { maybeAutoClean() }
-        widget.refresh()
+        widget.refresh(syncFinished = true)
         summary.errors
     }
 
@@ -124,12 +124,14 @@ class SyncWorker @AssistedInject constructor(
     @Assisted appContext: Context,
     @Assisted params: WorkerParameters,
     private val coordinator: SyncCoordinator,
+    private val widget: com.trimail.widget.WidgetUpdater,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result = try {
         coordinator.run()
         runCatching { coordinator.backfill() }
         Result.success()
     } catch (e: Exception) {
+        widget.refresh(syncFinished = true)
         if (runAttemptCount < 3) Result.retry() else Result.failure()
     }
 }
