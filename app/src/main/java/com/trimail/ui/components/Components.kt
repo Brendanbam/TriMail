@@ -375,17 +375,51 @@ fun MoveDialog(onDismiss: () -> Unit, onPick: (MoveTarget) -> Unit) {
     )
 }
 
-/** Reports the rendered content height (px) whenever it changes — images loading, zooming, etc. */
+/**
+ * Reports the email's real content height (px) whenever it changes — images loading, zooming, etc.
+ *
+ * It measures the content itself (the #tm-root wrapper), not the page: a page is never shorter than
+ * the view, so emails built with "fill the screen" sections used to lock in a too-tall height and
+ * leave a big blank area under them.
+ */
 private class EmailWebView(context: Context, private val onHeight: (Int) -> Unit) : WebView(context) {
     private var last = -1
+    private var pending = false
 
-    override fun onDraw(canvas: android.graphics.Canvas) {
-        super.onDraw(canvas)
-        val h = computeVerticalScrollRange().coerceIn(1, 200_000)
+    private val measure = Runnable {
+        pending = false
+        // Runs as the app, not as the email: the page's CSP blocks the email's own scripts.
+        evaluateJavascript(
+            "(function(){var r=document.getElementById('tm-root');if(!r)return -1;" +
+                "return Math.ceil(r.getBoundingClientRect().bottom+window.scrollY+8);})()",
+        ) { result ->
+            val css = result?.trim('"')?.toDoubleOrNull() ?: -1.0
+            @Suppress("DEPRECATION")
+            val h = if (css > 0) (css * scale).toInt() else computeVerticalScrollRange()
+            report(h)
+        }
+    }
+
+    private fun report(px: Int) {
+        val h = px.coerceIn(1, 200_000)
         if (kotlin.math.abs(h - last) > 2) {
             last = h
             onHeight(h)
         }
+    }
+
+    /** Re-measure shortly after anything redraws (coalesced so it runs at most a few times a second). */
+    fun scheduleMeasure(delayMs: Long = 120) {
+        if (pending) return
+        pending = true
+        postDelayed(measure, delayMs)
+    }
+
+    fun resetHeight() { last = -1 }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        super.onDraw(canvas)
+        scheduleMeasure()
     }
 }
 
@@ -406,6 +440,15 @@ private class EmailFrame(context: Context, val web: WebView) : FrameLayout(conte
 enum class ImagePolicy { ALLOW_ALL, BLOCK_TRACKERS, BLOCK_ALL }
 
 private class SandboxClient(@Volatile var policy: ImagePolicy) : WebViewClient() {
+    override fun onPageFinished(view: WebView, url: String?) {
+        (view as? EmailWebView)?.let { w ->
+            w.scheduleMeasure(0)
+            // Late images and fonts settle after "finished".
+            w.postDelayed({ w.scheduleMeasure(0) }, 600)
+            w.postDelayed({ w.scheduleMeasure(0) }, 2000)
+        }
+    }
+
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val uri = request.url
         val ctx = view.context
@@ -436,7 +479,7 @@ private class SandboxClient(@Volatile var policy: ImagePolicy) : WebViewClient()
 }
 
 /**
- * Sandboxed HTML renderer: JavaScript, file and content access are disabled and links open in the
+ * Sandboxed HTML renderer: the email's scripts are blocked (CSP), file and content access are disabled and links open in the
  * browser. [policy] decides remote content: everything, everything except tracking pixels, or nothing.
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -447,11 +490,13 @@ fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modi
     }
     val doc = remember(body) {
         """<!doctype html><html><head><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>html,body{height:auto!important;min-height:0!important;overflow:visible!important}
+        #tm-root{display:flow-root} table[height="100%"],table[style*="height:100%"],table[style*="height: 100%"]{height:auto!important}
         body{margin:0;padding:4px;word-wrap:break-word;overflow-wrap:anywhere;font-family:sans-serif;color:#202124;background:#fff}
         img{max-width:100%!important;height:auto!important} table{max-width:100%!important} pre{white-space:pre-wrap}</style>
-        </head><body>$body</body></html>"""
+        </head><body><div id="tm-root">$body</div></body></html>"""
     }
     val density = LocalDensity.current
     // The email is exactly as tall as its content, so it never scrolls inside itself;
@@ -465,7 +510,8 @@ fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modi
                 EmailFrame(ctx, EmailWebView(ctx) { contentPx = it }.apply {
                     overScrollMode = View.OVER_SCROLL_NEVER
                     isVerticalScrollBarEnabled = false
-                    settings.javaScriptEnabled = false
+                    // Only so TriMail can measure the email; the email's own scripts are blocked by the CSP above.
+                    settings.javaScriptEnabled = true
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     settings.domStorageEnabled = false
@@ -486,6 +532,7 @@ fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modi
                     wv.settings.blockNetworkImage = blockAll
                     wv.settings.blockNetworkLoads = blockAll
                     wv.tag = tag
+                    (wv as? EmailWebView)?.resetHeight()
                     wv.loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
                 }
             },
