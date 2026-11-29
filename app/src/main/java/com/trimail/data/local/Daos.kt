@@ -182,6 +182,21 @@ abstract class MessageDao {
     @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE folder = 'INBOX' AND isRead = 0 AND isOutgoing = 0 AND muted = 0 AND snoozedUntil IS NULL ORDER BY dateMillis DESC LIMIT :limit")
     abstract suspend fun latestUnread(limit: Int): List<MessageEntity>
 
+    /** Newest conversation per thread across every inbox (the widget's list). */
+    @Query(
+        """
+        SELECT $LIGHT_COLUMNS FROM messages WHERE id IN (
+            SELECT id FROM (
+                SELECT id, MAX(dateMillis) FROM messages
+                WHERE folder = 'INBOX' AND snoozedUntil IS NULL
+                GROUP BY threadKey
+            )
+        )
+        ORDER BY dateMillis DESC LIMIT :limit
+        """
+    )
+    abstract suspend fun latestInboxThreads(limit: Int): List<MessageEntity>
+
     @Query(
         """
         SELECT COUNT(*) FROM messages m
@@ -383,6 +398,27 @@ interface AccountDao {
 
     @Query("UPDATE accounts SET needsReauth = :needs, lastError = :error WHERE id = :id")
     suspend fun setStatus(id: String, needs: Boolean, error: String?)
+
+    /** Written by the regular sync; never touches older-mail progress (the background job owns that). */
+    @Query(
+        """
+        UPDATE accounts SET gmailHistoryId = :historyId, yahooInboxLastUid = :inLast, yahooInboxValidity = :inValidity,
+            yahooSentLastUid = :sentLast, yahooSentValidity = :sentValidity, lastSyncMillis = :syncedAt,
+            needsReauth = 0, lastError = NULL
+        WHERE id = :id
+        """
+    )
+    suspend fun updateSyncState(
+        id: String, historyId: String?, inLast: Long, inValidity: Long, sentLast: Long, sentValidity: Long, syncedAt: Long,
+    )
+
+    @Query(
+        """
+        UPDATE accounts SET gmailBackfillToken = :token, yahooInboxLowUid = :lowUid, backfillCount = :count, backfillDone = :done
+        WHERE id = :id
+        """
+    )
+    suspend fun updateBackfill(id: String, token: String?, lowUid: Long, count: Int, done: Boolean)
 }
 
 @Dao

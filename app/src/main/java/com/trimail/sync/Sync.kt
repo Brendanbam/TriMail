@@ -100,6 +100,16 @@ class SyncCoordinator @Inject constructor(
         if (cleaned > 0 && s.notifications) notifier.notifyCleaned(cleaned, plan.byCategory)
     }
 
+    private val backfillMutex = Mutex()
+
+    /**
+     * Older-mail download. Separate lock from [run], so pull-to-refresh never waits behind it.
+     * Called by the background worker only.
+     */
+    suspend fun backfill() = backfillMutex.withLock {
+        if (repo.backfillAll() > 0) widget.refresh()
+    }
+
     /** Manual "Clean now" from the Auto-Clean screen. */
     suspend fun cleanNow(): Int = mutex.withLock {
         val s = settings.current()
@@ -117,6 +127,7 @@ class SyncWorker @AssistedInject constructor(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result = try {
         coordinator.run()
+        runCatching { coordinator.backfill() }
         Result.success()
     } catch (e: Exception) {
         if (runAttemptCount < 3) Result.retry() else Result.failure()

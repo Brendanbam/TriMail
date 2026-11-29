@@ -32,6 +32,8 @@ interface MailRepository {
 
     suspend fun getMessage(key: String): EmailMessage?
     suspend fun syncAll(): SyncSummary
+    /** Downloads one batch of older mail per account; background only. Returns messages added. */
+    suspend fun backfillAll(): Int
     suspend fun setRead(key: String, read: Boolean)
     suspend fun archive(key: String)
     suspend fun trash(key: String)

@@ -17,6 +17,9 @@ import com.trimail.domain.classify.AutoCleaner
 import com.trimail.domain.classify.EmailSafety
 import com.trimail.data.local.PendingActionEntity
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.flow
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.CleanAction
@@ -160,17 +163,22 @@ class MailRepositoryImpl @Inject constructor(
 
     override suspend fun syncAll(): SyncSummary {
         val ruleList = rules.enabled().map { it.toDomain() }
-        val errors = mutableListOf<String>()
-        for (account in accounts.getAll()) {
-            try {
-                syncOne(account, ruleList)
-            } catch (e: ReauthRequiredException) {
-                accounts.setStatus(account.id, true, e.message)
-                errors += "${account.label}: sign-in needed"
-            } catch (e: Exception) {
-                accounts.setStatus(account.id, false, e.message?.take(200))
-                errors += "${account.label}: ${e.message?.take(120) ?: e.javaClass.simpleName}"
-            }
+        // All accounts at once: Gmail 1, Gmail 2 and Yahoo don't wait on each other.
+        val errors = coroutineScope {
+            accounts.getAll().map { account ->
+                async {
+                    try {
+                        syncOne(account, ruleList)
+                        null
+                    } catch (e: ReauthRequiredException) {
+                        accounts.setStatus(account.id, true, e.message)
+                        "${account.label}: sign-in needed"
+                    } catch (e: Exception) {
+                        accounts.setStatus(account.id, false, e.message?.take(200))
+                        "${account.label}: ${e.message?.take(120) ?: e.javaClass.simpleName}"
+                    }
+                }
+            }.awaitAll().filterNotNull()
         }
         val pending = messages.pendingNotifications()
         if (pending.isNotEmpty()) messages.markNotified(pending.map { it.msgKey })
@@ -191,8 +199,6 @@ class MailRepositoryImpl @Inject constructor(
                     if (read) remoteRead += entity
                 }
             }
-            // Older mail pulled in the background: stored quietly, never notified, rules applied locally only.
-            for (raw in result.backfill) store(raw, notified = true, ruleList)
             if (result.deletedRemoteIds.isNotEmpty()) messages.deleteByRemoteIds(account.id, result.deletedRemoteIds)
             result.readStates.forEach { (rid, read) -> messages.setReadByRemoteId(account.id, rid, read) }
             val present = result.inboxPresent
@@ -201,13 +207,33 @@ class MailRepositoryImpl @Inject constructor(
                 val gone = messages.yahooInboxRemoteIdsSince(account.id, since).filter { it !in present }
                 if (gone.isNotEmpty()) messages.archiveByRemoteIds(account.id, gone)
             }
-            accounts.upsert(
-                result.updatedAccount.copy(needsReauth = false, lastError = null, lastSyncMillis = System.currentTimeMillis())
+            val u = result.updatedAccount
+            accounts.updateSyncState(
+                u.id, u.gmailHistoryId, u.yahooInboxLastUid, u.yahooInboxValidity,
+                u.yahooSentLastUid, u.yahooSentValidity, System.currentTimeMillis(),
             )
+            if (result.resetBackfill) accounts.updateBackfill(u.id, u.gmailBackfillToken, u.yahooInboxLowUid, u.backfillCount, u.backfillDone)
         }
         // Rule side-effects that must reach the server (queued for retry if they fail).
         remoteRead.forEach { remote(account, it, A_READ) }
         remoteArchive.forEach { remote(account, it, A_ARCHIVE) }
+    }
+
+    override suspend fun backfillAll(): Int {
+        val ruleList = rules.enabled().map { it.toDomain() }
+        var added = 0
+        for (account in accounts.getAll()) {
+            if (account.backfillDone || account.needsReauth) continue
+            val r = runCatching { provider(account).backfill(account) }.getOrNull() ?: continue
+            db.withTransaction {
+                // Older mail is stored quietly: never notified, rules applied locally only.
+                for (raw in r.backfill) store(raw, notified = true, ruleList)
+                val u = r.updatedAccount
+                accounts.updateBackfill(u.id, u.gmailBackfillToken, u.yahooInboxLowUid, u.backfillCount, u.backfillDone)
+            }
+            added += r.backfill.size
+        }
+        return added
     }
 
     private data class Stored(val entity: MessageEntity, val isNew: Boolean, val archive: Boolean, val read: Boolean)

@@ -132,31 +132,10 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 if (d != null && d < windowSince) windowSince = d
             }
 
-            // Gradually download older inbox mail (newest first) so search covers more history.
+            // Older-mail progress restarts if Yahoo reset the inbox's UIDs (or on first sync).
             val validityChanged = inValidity != account.yahooInboxValidity
-            var low = if (validityChanged) 0L else account.yahooInboxLowUid
-            var backfillCount = if (validityChanged) 0 else account.backfillCount
-            var backfillDone = if (validityChanged) false else account.backfillDone
-            if (low == 0L && count > 0) {
-                low = inbox.getUID(inbox.getMessage(max(1, count - INITIAL_INBOX + 1)))
-            }
-            var older = emptyList<RawMail>()
-            if (!initial && !backfillDone) {
-                runCatching {
-                    if (low <= 1 || backfillCount >= BACKFILL_LIMIT) {
-                        backfillDone = true
-                    } else {
-                        val start = max(1L, low - BACKFILL_SCAN)
-                        val range = inbox.getMessagesByUID(start, low - 1)
-                        if (range.isNotEmpty()) inbox.fetch(range, fp)
-                        val take = range.sortedByDescending { inbox.getUID(it) }.take(BACKFILL_PAGE)
-                        older = take.mapNotNull { m -> runCatching { parse(account, inbox, m, Folder.INBOX) }.getOrNull() }
-                        backfillCount += take.size
-                        low = take.minOfOrNull { inbox.getUID(it) } ?: start
-                        if (start == 1L && take.size == range.size) backfillDone = true
-                    }
-                }
-            }
+            val resetBackfill = initial || validityChanged
+            val low = if (resetBackfill && count > 0) inbox.getUID(inbox.getMessage(max(1, count - INITIAL_INBOX + 1))) else account.yahooInboxLowUid
             inbox.close(false)
 
             val sent = store.getFolder(SENT) as IMAPFolder
@@ -175,9 +154,11 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 updatedAccount = account.copy(
                     yahooInboxLastUid = inLast, yahooInboxValidity = inValidity,
                     yahooSentLastUid = sentLast, yahooSentValidity = sentValidity,
-                    yahooInboxLowUid = low, backfillCount = backfillCount, backfillDone = backfillDone,
+                    yahooInboxLowUid = low,
+                    backfillCount = if (resetBackfill) 0 else account.backfillCount,
+                    backfillDone = if (resetBackfill) false else account.backfillDone,
                 ),
-                backfill = older,
+                resetBackfill = resetBackfill,
                 initial = initial,
                 readStates = readStates,
                 inboxPresent = if (window.isNotEmpty()) present else null,
@@ -332,6 +313,53 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 result?.firstOrNull()?.let { "$destName|${it.uid}" }
             } finally {
                 runCatching { if (src.isOpen) src.close(false) }
+            }
+        }
+    }
+
+    /** One batch of older inbox mail (newest first), on its own connection, from the background worker. */
+    override suspend fun backfill(account: AccountEntity): SyncResult? {
+        if (account.yahooInboxLastUid == 0L || account.backfillDone) return null
+        return withContext(Dispatchers.IO) {
+            withStore(account) { store ->
+                val inbox = store.getFolder(INBOX) as IMAPFolder
+                inbox.open(JFolder.READ_ONLY)
+                try {
+                    // UIDs were reset since the last sync; the next regular sync restarts progress.
+                    if (inbox.uidValidity != account.yahooInboxValidity) return@withStore null
+                    var low = account.yahooInboxLowUid
+                    if (low == 0L) {
+                        val c = inbox.messageCount
+                        if (c == 0) return@withStore SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)
+                        low = inbox.getUID(inbox.getMessage(max(1, c - INITIAL_INBOX + 1)))
+                    }
+                    if (low <= 1 || account.backfillCount >= BACKFILL_LIMIT) {
+                        return@withStore SyncResult(emptyList(), account.copy(yahooInboxLowUid = low, backfillDone = true), initial = false)
+                    }
+                    val start = max(1L, low - BACKFILL_SCAN)
+                    val range = inbox.getMessagesByUID(start, low - 1)
+                    val fp = FetchProfile().apply {
+                        add(UIDFolder.FetchProfileItem.UID); add(FetchProfile.Item.ENVELOPE); add(FetchProfile.Item.FLAGS)
+                        add(FetchProfile.Item.CONTENT_INFO); EXTRA_HEADERS.forEach { add(it) }
+                    }
+                    if (range.isNotEmpty()) inbox.fetch(range, fp)
+                    val take = range.sortedByDescending { inbox.getUID(it) }.take(BACKFILL_PAGE)
+                    val older = take.mapNotNull { m -> runCatching { parse(account, inbox, m, Folder.INBOX) }.getOrNull() }
+                    val newLow = take.minOfOrNull { inbox.getUID(it) } ?: start
+                    val count = account.backfillCount + take.size
+                    SyncResult(
+                        messages = emptyList(),
+                        backfill = older,
+                        initial = false,
+                        updatedAccount = account.copy(
+                            yahooInboxLowUid = newLow,
+                            backfillCount = count,
+                            backfillDone = (start == 1L && take.size == range.size) || count >= BACKFILL_LIMIT,
+                        ),
+                    )
+                } finally {
+                    runCatching { inbox.close(false) }
+                }
             }
         }
     }

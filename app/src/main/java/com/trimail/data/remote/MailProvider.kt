@@ -60,6 +60,8 @@ data class SyncResult(
     val inboxWindowSince: Long? = null,
     /** Older inbox mail downloaded a little at a time after the first sync; never notifies. */
     val backfill: List<RawMail> = emptyList(),
+    /** True when this result (re)starts older-mail download progress, e.g. first sync or a Yahoo UID reset. */
+    val resetBackfill: Boolean = false,
 )
 
 interface MailProvider {
@@ -71,6 +73,12 @@ interface MailProvider {
     /** Sends and returns the sent message so it can be stored locally (for threading + Waiting On). */
     suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail
     suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray
+
+    /**
+     * Downloads one batch of older inbox mail (runs in the background, never on pull-to-refresh).
+     * Returns null when there is nothing left to do.
+     */
+    suspend fun backfill(account: AccountEntity): SyncResult? = null
 
     /**
      * Archives (or trashes) many messages in one go. Returns msgKey -> new remote id

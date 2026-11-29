@@ -186,33 +186,35 @@ class GmailProvider @Inject constructor(
 
     override suspend fun sync(account: AccountEntity): SyncResult = withToken(account) { token ->
         val history = account.gmailHistoryId
-        val main = if (history == null) fullSync(token, account) else try {
+        if (history == null) fullSync(token, account) else try {
             incrementalSync(token, account, history)
         } catch (e: GmailHttpException) {
             if (e.code == 404) fullSync(token, account) else throw e
         }
-        // Gradually pull older inbox mail so search and buckets cover more than the first page.
-        if (main.initial || main.updatedAccount.backfillDone) main
-        else runCatching { backfill(token, main) }.getOrDefault(main)
     }
 
-    private suspend fun backfill(token: String, main: SyncResult): SyncResult {
-        val acct = main.updatedAccount
-        if (acct.backfillCount >= BACKFILL_LIMIT) return main.copy(updatedAccount = acct.copy(backfillDone = true))
-        // Accounts set up before backfill existed: skip past the first page we already have.
-        val pageToken = acct.gmailBackfillToken ?: listPage(token, "INBOX", initialInbox, null).second
-            ?: return main.copy(updatedAccount = acct.copy(backfillDone = true))
-        val (ids, next) = listPage(token, "INBOX", BACKFILL_PAGE, pageToken)
-        val older = fetchAll(token, acct, ids)
-        val count = acct.backfillCount + ids.size
-        return main.copy(
-            backfill = older,
-            updatedAccount = acct.copy(
-                gmailBackfillToken = next,
-                backfillCount = count,
-                backfillDone = next == null || count >= BACKFILL_LIMIT,
-            ),
-        )
+    /** One page of older inbox mail; runs from the background worker so refresh stays fast. */
+    override suspend fun backfill(account: AccountEntity): SyncResult? {
+        if (account.gmailHistoryId == null || account.backfillDone) return null
+        return withToken(account) { token ->
+            if (account.backfillCount >= BACKFILL_LIMIT) return@withToken SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)
+            // Accounts set up before backfill existed: skip past the first page we already have.
+            val pageToken = account.gmailBackfillToken ?: listPage(token, "INBOX", initialInbox, null).second
+                ?: return@withToken SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)
+            val (ids, next) = listPage(token, "INBOX", BACKFILL_PAGE, pageToken)
+            val older = fetchAll(token, account, ids)
+            val count = account.backfillCount + ids.size
+            SyncResult(
+                messages = emptyList(),
+                backfill = older,
+                initial = false,
+                updatedAccount = account.copy(
+                    gmailBackfillToken = next,
+                    backfillCount = count,
+                    backfillDone = next == null || count >= BACKFILL_LIMIT,
+                ),
+            )
+        }
     }
 
     private suspend fun listPage(token: String, label: String, max: Int, pageToken: String?): Pair<List<String>, String?> {
@@ -232,6 +234,7 @@ class GmailProvider @Inject constructor(
             msgs,
             account.copy(gmailHistoryId = historyId, gmailBackfillToken = nextInbox, backfillCount = 0, backfillDone = nextInbox == null),
             initial = true,
+            resetBackfill = true,
         )
     }
 
