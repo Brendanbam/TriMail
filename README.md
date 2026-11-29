@@ -121,6 +121,7 @@ Debug builds use the package `com.trimail.app.debug` — add a second Android OA
 ## Notes & limits
 
 - Gmail push needs a Pub/Sub backend, so Gmail syncs every 15 minutes (or on pull-to-refresh). Yahoo can be near-instant with **Settings → Yahoo push (IMAP IDLE)**; Android 15 caps that kind of background service at about 6 hours a day, after which the 15-minute sync takes over.
-- First sync pulls the latest ~120 inbox and ~60 sent messages per account; after that it's incremental.
+- First sync pulls the latest ~120 inbox and ~60 sent messages per account; after that it's incremental, and older inbox mail (up to ~1,500 per account) is downloaded 100 at a time in the background so offline search covers more history.
+- Archive / delete / read changes that fail (no signal, rate limits) are queued and retried automatically on the next sync.
 - Categorisation, tracking-number and bill extraction run entirely on the device. Use **Move / recategorize** on a message to correct a bucket — your choice sticks.
 - Snooze and categories are local to TriMail; archive, delete, and read state sync back to Gmail/Yahoo.

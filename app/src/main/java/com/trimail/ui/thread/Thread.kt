@@ -305,7 +305,11 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
         val lastKey = thread.lastOrNull()?.key
         val tracking = thread.flatMap { it.tracking }.distinctBy { it.number }
         val bill = thread.lastOrNull { it.billAmount != null || it.billDueDate != null }
-        val unsub = thread.lastOrNull { it.listUnsubscribe != null && !it.isOutgoing }
+        // No one-tap unsubscribe on scams: it would only confirm the address is live.
+        val unsub = thread.lastOrNull {
+            it.listUnsubscribe != null && !it.isOutgoing &&
+                EmailSafety.suspiciousReason(it.fromName, it.fromEmail, it.subject, it.bodyText, it.bodyHtml, true) == null
+        }
 
         LazyColumn(
             Modifier.padding(padding).fillMaxSize(),

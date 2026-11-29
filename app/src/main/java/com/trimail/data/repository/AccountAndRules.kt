@@ -77,6 +77,7 @@ class AccountRepositoryImpl @Inject constructor(
 
     override suspend fun remove(accountId: String) {
         db.messageDao().deleteAccount(accountId)
+        db.pendingActionDao().deleteAccount(accountId)
         db.attachmentDao().deleteForAccount("$accountId:")
         secure.remove(accountId)
         dao.delete(accountId)

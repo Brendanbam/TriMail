@@ -79,6 +79,11 @@ android {
     }
 }
 
+ksp {
+    // Room writes its schema JSON here so migrations can be checked against it.
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
@@ -127,4 +132,6 @@ dependencies {
     implementation(libs.jakarta.mail.android)
     implementation(libs.jakarta.activation.android)
     implementation(libs.security.crypto)
+
+    testImplementation(libs.junit)
 }

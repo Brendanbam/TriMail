@@ -170,6 +170,7 @@ fun MailboxScreen(
     val selectedKey by vm.selectedKey.collectAsState()
 
     val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val dark = Deck.colors.isDark
     val accountMap = accounts.associateBy { it.id }
@@ -202,6 +203,7 @@ fun MailboxScreen(
                 onSync = { vm.refresh() },
                 dark = dark,
                 onToggleTheme = { vm.setTheme(!dark) },
+                onResetTheme = { vm.followSystemTheme(); scope.launch { snackbar.showSnackbar("Theme now follows your phone") } },
                 needsReauth = accounts.any { it.needsReauth },
                 onSelectBox = { vm.box.value = it },
                 onNavigate = onNavigate,
@@ -257,6 +259,7 @@ private fun CommandBar(
     onSync: () -> Unit,
     dark: Boolean,
     onToggleTheme: () -> Unit,
+    onResetTheme: () -> Unit,
     needsReauth: Boolean,
     onSelectBox: (Mailbox) -> Unit,
     onNavigate: (String) -> Unit,
@@ -309,7 +312,13 @@ private fun CommandBar(
             if (refreshing) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
             else DeckIconButton(Icons.Default.Refresh, "Sync now", onSync)
         }
-        DeckIconButton(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode, "Toggle theme", onToggleTheme)
+        // Tap: switch light/dark. Long-press: go back to following the phone's theme.
+        DeckIconButton(
+            if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,
+            if (dark) "Switch to light theme" else "Switch to dark theme",
+            onToggleTheme,
+            onLongClick = onResetTheme,
+        )
         Box {
             DeckIconButton(
                 if (needsReauth) Icons.Default.Warning else Icons.Default.MoreVert, "More", { menu = true },

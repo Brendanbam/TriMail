@@ -19,6 +19,7 @@ coroutines = "1.9.0"
 playServicesAuth = "21.3.0"
 jakartaMail = "1.6.7"
 securityCrypto = "1.1.0-alpha06"
+junit = "4.13.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -51,6 +52,7 @@ play-services-auth = { group = "com.google.android.gms", name = "play-services-a
 jakarta-mail-android = { group = "com.sun.mail", name = "android-mail", version.ref = "jakartaMail" }
 jakarta-activation-android = { group = "com.sun.mail", name = "android-activation", version.ref = "jakartaMail" }
 security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -45,6 +45,9 @@ interface MailRepository {
     suspend fun quickReply(key: String, text: String)
     suspend fun downloadAttachment(attachmentId: Long): File
     suspend fun applyRulesToExisting(): Int
+    /** Retries server changes that failed earlier (offline etc.). Returns how many went through. */
+    suspend fun replayPending(): Int
+    fun observePendingActions(): Flow<Int>
 
     // Auto-Clean
     suspend fun planAutoClean(settings: AutoCleanSettings): CleanPlan

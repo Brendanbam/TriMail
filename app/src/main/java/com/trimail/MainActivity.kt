@@ -39,6 +39,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
+import com.trimail.sync.ImapIdleService
 
 @HiltViewModel
 class MainViewModel @Inject constructor(settings: SettingsRepository) : ViewModel() {
@@ -60,7 +63,12 @@ object Routes {
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
-    companion object { const val EXTRA_ROUTE = "route" }
+    companion object {
+        const val EXTRA_ROUTE = "route"
+        private val SAFE_ROUTES = setOf("accounts", "clean", "rules", "settings", "tracker")
+    }
+
+    @Inject lateinit var settingsRepo: SettingsRepository
 
     private var pendingRoute by mutableStateOf<String?>(null)
 
@@ -125,10 +133,19 @@ class MainActivity : ComponentActivity() {
         routeFrom(intent)?.let { pendingRoute = it }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Android only allows starting the Yahoo push service while the app is on screen (or at boot).
+        lifecycleScope.launch {
+            if (settingsRepo.current().imapIdle) runCatching { ImapIdleService.start(this@MainActivity) }
+        }
+    }
+
     private fun routeFrom(intent: Intent?): String? {
         intent ?: return null
-        intent.getStringExtra(NotificationHelper.OPEN_KEY)?.let { return Routes.thread(it) }
-        intent.getStringExtra(EXTRA_ROUTE)?.let { return it }
+        // MainActivity is exported, so never trust extras blindly: unknown routes would crash navigation.
+        intent.getStringExtra(NotificationHelper.OPEN_KEY)?.takeIf { it.isNotBlank() && it.length < 1000 }?.let { return Routes.thread(it) }
+        intent.getStringExtra(EXTRA_ROUTE)?.takeIf { it in SAFE_ROUTES }?.let { return it }
         if (intent.action == Intent.ACTION_SENDTO) {
             val to = intent.data?.schemeSpecificPart?.substringBefore('?')
             return Routes.compose("NEW", to = to)

@@ -50,12 +50,20 @@ class ImapIdleService : Service() {
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setOngoing(true)
             .build()
-        ServiceCompat.startForeground(
-            this, 4711, n,
-            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
-        )
+        val started = runCatching {
+            ServiceCompat.startForeground(
+                this, 4711, n,
+                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
+            )
+        }.isSuccess
+        if (!started) {
+            // Android refused (app in background): fall back to the 15-minute sync and try again on next app open.
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (jobs.isEmpty()) startIdling()
-        return START_STICKY
+        // Not sticky: a system restart from the background isn't allowed to go foreground and would crash.
+        return START_NOT_STICKY
     }
 
     private fun startIdling() {

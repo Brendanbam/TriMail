@@ -26,7 +26,7 @@ abstract class MessageDao {
     /** Latest message per thread in a folder; pinned threads float to the top. */
     @Query(
         """
-        SELECT * FROM messages WHERE id IN (
+        SELECT $LIGHT_COLUMNS FROM messages WHERE id IN (
             SELECT id FROM (
                 SELECT id, MAX(dateMillis) FROM messages
                 WHERE folder = :folder AND snoozedUntil IS NULL
@@ -42,7 +42,7 @@ abstract class MessageDao {
 
     @Query(
         """
-        SELECT * FROM messages WHERE snoozedUntil IS NOT NULL
+        SELECT $LIGHT_COLUMNS FROM messages WHERE snoozedUntil IS NOT NULL
           AND (:accountId IS NULL OR accountId = :accountId)
         ORDER BY snoozedUntil ASC
         """
@@ -51,7 +51,7 @@ abstract class MessageDao {
 
     @Query(
         """
-        SELECT * FROM messages WHERE pinned = 1 AND folder != 'TRASH'
+        SELECT $LIGHT_COLUMNS FROM messages WHERE pinned = 1 AND folder != 'TRASH'
           AND (:accountId IS NULL OR accountId = :accountId)
         ORDER BY dateMillis DESC
         """
@@ -61,7 +61,7 @@ abstract class MessageDao {
     /** Incoming asks with no later outgoing message in the same thread. */
     @Query(
         """
-        SELECT * FROM messages m
+        SELECT $LIGHT_COLUMNS FROM messages m
         WHERE m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
           AND m.folder != 'TRASH' AND m.dateMillis > :since
           AND (:accountId IS NULL OR m.accountId = :accountId)
@@ -80,7 +80,7 @@ abstract class MessageDao {
     /** Last sent message per thread, older than the cutoff, with nothing received after it. */
     @Query(
         """
-        SELECT * FROM messages m
+        SELECT $LIGHT_COLUMNS FROM messages m
         WHERE m.isOutgoing = 1 AND m.followUpDismissed = 0
           AND m.dateMillis < :cutoff AND m.dateMillis > :since
           AND (:accountId IS NULL OR m.accountId = :accountId)
@@ -98,7 +98,7 @@ abstract class MessageDao {
 
     @Query(
         """
-        SELECT messages.* FROM messages
+        SELECT $LIGHT_COLUMNS_Q FROM messages
         JOIN messages_fts ON messages.id = messages_fts.rowid
         WHERE messages_fts MATCH :query
           AND (:accountId IS NULL OR messages.accountId = :accountId)
@@ -107,10 +107,10 @@ abstract class MessageDao {
     )
     abstract fun search(query: String, accountId: String?): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE tracking IS NOT NULL AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 200")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE tracking IS NOT NULL AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 200")
     abstract fun observePackages(): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE category = 'BILLS' AND isOutgoing = 0 AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 200")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE category = 'BILLS' AND isOutgoing = 0 AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 200")
     abstract fun observeBills(): Flow<List<MessageEntity>>
 
     @Query(
@@ -122,20 +122,63 @@ abstract class MessageDao {
     )
     abstract fun observeUnreadCounts(): Flow<List<AccountCount>>
 
-    @Query("SELECT * FROM messages WHERE notified = 0 AND isOutgoing = 0 AND isRead = 0 AND muted = 0 AND folder = 'INBOX' AND snoozedUntil IS NULL")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE notified = 0 AND isOutgoing = 0 AND isRead = 0 AND muted = 0 AND folder = 'INBOX' AND snoozedUntil IS NULL")
     abstract suspend fun pendingNotifications(): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE isOutgoing = 0 AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 3000")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE isOutgoing = 0 AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 3000")
     abstract suspend fun recentIncoming(): List<MessageEntity>
 
     @Query("SELECT remoteId FROM messages WHERE accountId = :accountId AND folder = 'INBOX' AND remoteId LIKE 'Inbox|%' AND dateMillis >= :since")
     abstract suspend fun yahooInboxRemoteIdsSince(accountId: String, since: Long): List<String>
 
+    // ---------- counts (Triage Radar) ----------
+
+    @Query("SELECT COUNT(DISTINCT threadKey) FROM messages WHERE folder = 'INBOX' AND snoozedUntil IS NULL")
+    abstract fun countInboxThreads(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE snoozedUntil IS NOT NULL")
+    abstract fun countSnoozed(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE pinned = 1 AND folder != 'TRASH'")
+    abstract fun countPinned(): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM messages m
+        WHERE m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
+          AND m.folder != 'TRASH' AND m.dateMillis > :since
+          AND NOT EXISTS (
+              SELECT 1 FROM messages r
+              WHERE r.threadKey = m.threadKey AND r.isOutgoing = 1 AND r.dateMillis > m.dateMillis
+          )
+          AND m.id IN (
+              SELECT id FROM (SELECT id, MAX(dateMillis) FROM messages WHERE isOutgoing = 0 GROUP BY threadKey)
+          )
+        """
+    )
+    abstract fun countNeedsReply(since: Long): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM messages m
+        WHERE m.isOutgoing = 1 AND m.followUpDismissed = 0
+          AND m.dateMillis < :cutoff AND m.dateMillis > :since
+          AND NOT EXISTS (
+              SELECT 1 FROM messages r
+              WHERE r.threadKey = m.threadKey AND r.isOutgoing = 0 AND r.dateMillis > m.dateMillis
+          )
+          AND m.id IN (
+              SELECT id FROM (SELECT id, MAX(dateMillis) FROM messages WHERE isOutgoing = 1 GROUP BY threadKey)
+          )
+        """
+    )
+    abstract fun countWaitingOn(cutoff: Long, since: Long): Flow<Int>
+
     // ---------- auto-clean ----------
 
     @Query(
         """
-        SELECT * FROM messages
+        SELECT $LIGHT_COLUMNS FROM messages
         WHERE folder = 'INBOX' AND isOutgoing = 0 AND category != 'PRIMARY'
           AND snoozedUntil IS NULL AND pinned = 0 AND isStarred = 0
           AND dateMillis < :olderThan
@@ -144,10 +187,10 @@ abstract class MessageDao {
     )
     abstract suspend fun cleanCandidates(olderThan: Long): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE msgKey IN (:keys)")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE msgKey IN (:keys)")
     abstract suspend fun getByKeys(keys: List<String>): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE folder = 'INBOX' AND isOutgoing = 0 AND fromEmail = :email COLLATE NOCASE")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE folder = 'INBOX' AND isOutgoing = 0 AND fromEmail = :email COLLATE NOCASE")
     abstract suspend fun inboxFromSender(email: String): List<MessageEntity>
 
     /** Bulk senders ranked by how much of their mail goes unopened. */
@@ -204,6 +247,19 @@ abstract class MessageDao {
         )
         return false
     }
+
+    /** Writes only the fields sender rules can change (never touches bodies). */
+    @Query(
+        """
+        UPDATE messages SET labels = :labels, folder = :folder, muted = :muted, isRead = :isRead,
+            notified = :notified, needsReply = :needsReply, pinned = :pinned
+        WHERE msgKey = :key
+        """
+    )
+    abstract suspend fun applyRuleResult(
+        key: String, labels: String, folder: String, muted: Boolean, isRead: Boolean,
+        notified: Boolean, needsReply: Boolean, pinned: Boolean,
+    )
 
     @Query("UPDATE messages SET isRead = :read WHERE msgKey = :key")
     abstract suspend fun setRead(key: String, read: Boolean)
@@ -302,4 +358,29 @@ interface RuleDao {
 
     @Query("DELETE FROM rules WHERE id = :id")
     suspend fun delete(id: Long)
+}
+
+@Dao
+interface PendingActionDao {
+    @Query("SELECT * FROM pending_actions ORDER BY id")
+    suspend fun all(): List<PendingActionEntity>
+
+    @Query("SELECT COUNT(*) FROM pending_actions")
+    fun observeCount(): Flow<Int>
+
+    @Insert
+    suspend fun insert(a: PendingActionEntity): Long
+
+    @Query("DELETE FROM pending_actions WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    @Query("UPDATE pending_actions SET attempts = attempts + 1 WHERE id = :id")
+    suspend fun bump(id: Long)
+
+    /** A newer action on the same message supersedes older ones (e.g. read then unread). */
+    @Query("DELETE FROM pending_actions WHERE msgKey = :msgKey AND action IN (:actions)")
+    suspend fun deleteFor(msgKey: String, actions: List<String>)
+
+    @Query("DELETE FROM pending_actions WHERE accountId = :accountId")
+    suspend fun deleteAccount(accountId: String)
 }

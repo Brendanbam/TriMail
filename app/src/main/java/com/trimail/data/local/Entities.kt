@@ -1,5 +1,6 @@
 package com.trimail.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Fts4
 import androidx.room.Index
@@ -22,6 +23,24 @@ data class AccountEntity(
     val needsReauth: Boolean = false,
     val lastSyncMillis: Long = 0,
     val lastError: String? = null,
+    // --- v2: gradual download of older inbox mail ("backfill") ---
+    /** Gmail: next page token for older INBOX messages; null when not started or finished. */
+    val gmailBackfillToken: String? = null,
+    /** Yahoo: lowest inbox UID downloaded so far (0 = unknown). */
+    @ColumnInfo(defaultValue = "0") val yahooInboxLowUid: Long = 0,
+    @ColumnInfo(defaultValue = "0") val backfillCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val backfillDone: Boolean = false,
+)
+
+/** A server-side change (read/archive/trash) that failed and will be retried on the next sync. */
+@Entity(tableName = "pending_actions", indices = [Index("msgKey")])
+data class PendingActionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val accountId: String,
+    val msgKey: String,
+    val action: String,
+    val createdAt: Long,
+    val attempts: Int = 0,
 )
 
 @Entity(
@@ -110,6 +129,26 @@ data class RuleEntity(
 )
 
 data class AccountCount(val accountId: String, val count: Int)
+
+/**
+ * Columns for list screens: everything except the (potentially huge) bodies, which are replaced
+ * with empty values. Keeps list memory small and avoids SQLite "row too big for CursorWindow".
+ */
+const val LIGHT_COLUMNS = "id, msgKey, accountId, remoteId, remoteThreadId, threadKey, folder, fromName, fromEmail, " +
+    "toList, ccList, subject, snippet, '' AS bodyText, NULL AS bodyHtml, dateMillis, isRead, isStarred, isOutgoing, " +
+    "hasAttachments, attachmentNames, category, categoryLocked, needsReply, isBulk, listUnsubscribe, listUnsubscribePost, " +
+    "messageIdHeader, inReplyTo, referencesHeader, snoozedUntil, pinned, muted, labels, tracking, billDueDate, billAmount, " +
+    "followUpDismissed, notified"
+
+/** Same as [LIGHT_COLUMNS] but qualified with the `messages.` table name, for joins. */
+const val LIGHT_COLUMNS_Q = "messages.id, messages.msgKey, messages.accountId, messages.remoteId, messages.remoteThreadId, " +
+    "messages.threadKey, messages.folder, messages.fromName, messages.fromEmail, messages.toList, messages.ccList, " +
+    "messages.subject, messages.snippet, '' AS bodyText, NULL AS bodyHtml, messages.dateMillis, messages.isRead, " +
+    "messages.isStarred, messages.isOutgoing, messages.hasAttachments, messages.attachmentNames, messages.category, " +
+    "messages.categoryLocked, messages.needsReply, messages.isBulk, messages.listUnsubscribe, messages.listUnsubscribePost, " +
+    "messages.messageIdHeader, messages.inReplyTo, messages.referencesHeader, messages.snoozedUntil, messages.pinned, " +
+    "messages.muted, messages.labels, messages.tracking, messages.billDueDate, messages.billAmount, " +
+    "messages.followUpDismissed, messages.notified"
 
 data class SenderStatRow(
     val fromEmail: String,

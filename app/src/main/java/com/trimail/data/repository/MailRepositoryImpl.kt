@@ -14,6 +14,10 @@ import com.trimail.data.remote.gmail.GmailProvider
 import com.trimail.data.remote.yahoo.YahooImapProvider
 import com.trimail.domain.classify.ActionDetector
 import com.trimail.domain.classify.AutoCleaner
+import com.trimail.domain.classify.EmailSafety
+import com.trimail.data.local.PendingActionEntity
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.CleanAction
 import com.trimail.domain.model.CleanPlan
@@ -71,6 +75,26 @@ class MailRepositoryImpl @Inject constructor(
     private val attachments = db.attachmentDao()
     private val accounts = db.accountDao()
     private val rules = db.ruleDao()
+    private val pending = db.pendingActionDao()
+
+    private companion object {
+        /** Keep any single stored email well under SQLite's 2 MB cursor window. */
+        const val MAX_HTML_CHARS = 600_000
+        const val MAX_TEXT_CHARS = 200_000
+        const val MAX_ATTEMPTS = 10
+        const val A_READ = "READ"
+        const val A_UNREAD = "UNREAD"
+        const val A_ARCHIVE = "ARCHIVE"
+        const val A_TRASH = "TRASH"
+    }
+
+    /** Re-evaluates time windows (Needs Reply / Waiting On) every 15 minutes while observed. */
+    private val ticker = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(15 * 60_000L)
+        }
+    }
 
     private fun provider(a: AccountEntity): MailProvider =
         if (a.type == AccountType.GMAIL.name) gmail else yahoo
@@ -88,10 +112,9 @@ class MailRepositoryImpl @Inject constructor(
         Mailbox.TRASH -> messages.observeFolder(Folder.TRASH.name, accountId, null).domain()
         Mailbox.SNOOZED -> messages.observeSnoozed(accountId).domain()
         Mailbox.PINNED -> messages.observePinned(accountId).domain()
-        Mailbox.NEEDS_REPLY -> messages.observeNeedsReply(accountId, System.currentTimeMillis() - 30 * dayMs).domain()
-        Mailbox.WAITING_ON -> settings.settings.flatMapLatest { s ->
-            val now = System.currentTimeMillis()
-            messages.observeWaitingOn(accountId, now - s.waitingOnDays * dayMs, now - 45 * dayMs)
+        Mailbox.NEEDS_REPLY -> ticker.flatMapLatest { now -> messages.observeNeedsReply(accountId, now - 30 * dayMs) }.domain()
+        Mailbox.WAITING_ON -> combine(settings.settings, ticker) { s, now -> s.waitingOnDays to now }.flatMapLatest { (days, now) ->
+            messages.observeWaitingOn(accountId, now - days * dayMs, now - 45 * dayMs)
         }.domain()
     }
 
@@ -112,18 +135,22 @@ class MailRepositoryImpl @Inject constructor(
     override fun observeUnreadCounts(): Flow<Map<String, Int>> =
         messages.observeUnreadCounts().map { l -> l.associate { it.accountId to it.count } }
 
+    /** Cheap COUNT queries — the Triage Radar never loads message rows. */
     override fun observeMailboxCounts(): Flow<Map<Mailbox, Int>> = combine(
-        observeMailbox(Mailbox.INBOX, null, null),
-        observeMailbox(Mailbox.NEEDS_REPLY, null, null),
-        observeMailbox(Mailbox.WAITING_ON, null, null),
-        observeMailbox(Mailbox.SNOOZED, null, null),
-        observeMailbox(Mailbox.PINNED, null, null),
+        messages.countInboxThreads(),
+        ticker.flatMapLatest { now -> messages.countNeedsReply(now - 30 * dayMs) },
+        combine(settings.settings, ticker) { s, now -> s.waitingOnDays to now }
+            .flatMapLatest { (days, now) -> messages.countWaitingOn(now - days * dayMs, now - 45 * dayMs) },
+        messages.countSnoozed(),
+        messages.countPinned(),
     ) { inbox, reply, waiting, snoozed, pinned ->
         mapOf(
-            Mailbox.INBOX to inbox.size, Mailbox.NEEDS_REPLY to reply.size, Mailbox.WAITING_ON to waiting.size,
-            Mailbox.SNOOZED to snoozed.size, Mailbox.PINNED to pinned.size,
+            Mailbox.INBOX to inbox, Mailbox.NEEDS_REPLY to reply, Mailbox.WAITING_ON to waiting,
+            Mailbox.SNOOZED to snoozed, Mailbox.PINNED to pinned,
         )
     }
+
+    override fun observePendingActions(): Flow<Int> = pending.observeCount()
 
     override fun observePackages() = messages.observePackages().domain()
     override fun observeBills() = messages.observeBills().domain()
@@ -158,18 +185,14 @@ class MailRepositoryImpl @Inject constructor(
 
         db.withTransaction {
             for (raw in result.messages) {
-                var entity = classify(raw).copy(notified = result.initial)
-                val (ruled, archive, read) = applyRules(entity, ruleList)
-                entity = ruled
-                val isNew = messages.upsertMerging(entity)
-                attachments.insertIfMissing(raw.key, raw.attachments.map {
-                    AttachmentEntity(messageKey = raw.key, filename = it.filename, mimeType = it.mimeType, size = it.size, remotePartId = it.remotePartId)
-                })
+                val (entity, isNew, archive, read) = store(raw, notified = result.initial, ruleList)
                 if (isNew && !result.initial) {
                     if (archive) remoteArchive += entity
                     if (read) remoteRead += entity
                 }
             }
+            // Older mail pulled in the background: stored quietly, never notified, rules applied locally only.
+            for (raw in result.backfill) store(raw, notified = true, ruleList)
             if (result.deletedRemoteIds.isNotEmpty()) messages.deleteByRemoteIds(account.id, result.deletedRemoteIds)
             result.readStates.forEach { (rid, read) -> messages.setReadByRemoteId(account.id, rid, read) }
             val present = result.inboxPresent
@@ -182,11 +205,71 @@ class MailRepositoryImpl @Inject constructor(
                 result.updatedAccount.copy(needsReauth = false, lastError = null, lastSyncMillis = System.currentTimeMillis())
             )
         }
-        // Rule side-effects that must reach the server.
-        remoteRead.forEach { runCatching { p.setRead(account, it, true) } }
-        remoteArchive.forEach { m ->
-            runCatching { p.archive(account, m) }.getOrNull()?.let { newId -> messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, newId) }
+        // Rule side-effects that must reach the server (queued for retry if they fail).
+        remoteRead.forEach { remote(account, it, A_READ) }
+        remoteArchive.forEach { remote(account, it, A_ARCHIVE) }
+    }
+
+    private data class Stored(val entity: MessageEntity, val isNew: Boolean, val archive: Boolean, val read: Boolean)
+
+    private suspend fun store(raw: RawMail, notified: Boolean, ruleList: List<SenderRule>): Stored {
+        val (entity, archive, read) = applyRules(classify(raw).copy(notified = notified), ruleList)
+        val isNew = messages.upsertMerging(entity)
+        attachments.insertIfMissing(raw.key, raw.attachments.map {
+            AttachmentEntity(messageKey = raw.key, filename = it.filename, mimeType = it.mimeType, size = it.size, remotePartId = it.remotePartId)
+        })
+        return Stored(entity, isNew, archive, read)
+    }
+
+    // ------------------------------------------------------------------ server actions + retry queue
+
+    /** Superseding pairs: a newer action replaces queued older ones for the same message. */
+    private fun supersedes(action: String) = when (action) {
+        A_READ, A_UNREAD -> listOf(A_READ, A_UNREAD)
+        else -> listOf(A_ARCHIVE, A_TRASH)
+    }
+
+    private suspend fun perform(a: AccountEntity, m: MessageEntity, action: String) {
+        val p = provider(a)
+        when (action) {
+            A_READ -> p.setRead(a, m, true)
+            A_UNREAD -> p.setRead(a, m, false)
+            A_ARCHIVE -> p.archive(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, it) }
+            A_TRASH -> p.trash(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.TRASH.name, it) }
         }
+    }
+
+    /** Pushes a change to Gmail/Yahoo; if that fails (offline, rate-limited, expired sign-in) it's queued and retried. */
+    private suspend fun remote(a: AccountEntity, m: MessageEntity, action: String) {
+        try {
+            perform(a, m, action)
+        } catch (e: Exception) {
+            enqueue(a.id, m.msgKey, action)
+        }
+    }
+
+    private suspend fun enqueue(accountId: String, msgKey: String, action: String) {
+        pending.deleteFor(msgKey, supersedes(action))
+        pending.insert(PendingActionEntity(accountId = accountId, msgKey = msgKey, action = action, createdAt = System.currentTimeMillis()))
+        scheduler.syncNow() // network-constrained, so it runs as soon as you're back online
+    }
+
+    override suspend fun replayPending(): Int {
+        var done = 0
+        val accountMap = accounts.getAll().associateBy { it.id }
+        for (item in pending.all()) {
+            val account = accountMap[item.accountId]
+            val m = messages.getByKeys(listOf(item.msgKey)).firstOrNull()
+            if (account == null || m == null) { pending.delete(item.id); continue }
+            try {
+                perform(account, m, item.action)
+                pending.delete(item.id)
+                done++
+            } catch (e: Exception) {
+                if (item.attempts + 1 >= MAX_ATTEMPTS) pending.delete(item.id) else pending.bump(item.id)
+            }
+        }
+        return done
     }
 
     /** Runs the on-device categorizer + extractors and builds the cached row. */
@@ -207,7 +290,12 @@ class MailRepositoryImpl @Inject constructor(
             threadKey = raw.threadKey, folder = raw.folder.name, fromName = raw.fromName, fromEmail = raw.fromEmail,
             toList = raw.to.joinToString(", "), ccList = raw.cc.joinToString(", "), subject = raw.subject,
             snippet = HtmlText.snippet(ActionDetector.latestContent(text).ifBlank { text }),
-            bodyText = text, bodyHtml = raw.bodyHtml, dateMillis = raw.dateMillis, isRead = raw.isRead,
+            bodyText = text.take(MAX_TEXT_CHARS),
+            bodyHtml = raw.bodyHtml?.let {
+                if (it.length <= MAX_HTML_CHARS) it
+                else it.take(MAX_HTML_CHARS) + "<p style=\"color:#888\"><i>This very large email was shortened on this device.</i></p>"
+            },
+            dateMillis = raw.dateMillis, isRead = raw.isRead,
             isStarred = raw.isStarred, isOutgoing = raw.isOutgoing, hasAttachments = raw.attachments.isNotEmpty(),
             attachmentNames = raw.attachments.joinToString(" ") { it.filename }, category = category.name,
             needsReply = needsReply, isBulk = raw.isBulk, listUnsubscribe = raw.listUnsubscribe,
@@ -247,13 +335,12 @@ class MailRepositoryImpl @Inject constructor(
         for (m in all) {
             val (e, archive, read) = applyRules(m, ruleList)
             if (e != m) {
-                messages.update(e)
+                // Light rows have no bodies, so write only the rule-controlled fields.
+                messages.applyRuleResult(e.msgKey, e.labels, e.folder, e.muted, e.isRead, e.notified, e.needsReply, e.pinned)
                 changed++
                 val acct = accountMap[m.accountId] ?: continue
-                if (read && !m.isRead) runCatching { provider(acct).setRead(acct, m, true) }
-                if (archive) runCatching { provider(acct).archive(acct, m) }.getOrNull()?.let {
-                    messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, it)
-                }
+                if (read && !m.isRead) remote(acct, m, A_READ)
+                if (archive) remote(acct, m, A_ARCHIVE)
             }
         }
         return changed
@@ -270,19 +357,19 @@ class MailRepositoryImpl @Inject constructor(
     override suspend fun setRead(key: String, read: Boolean) = withAccount(key) { a, m, p ->
         if (m.isRead == read) return@withAccount
         messages.setRead(key, read)
-        runCatching { p.setRead(a, m, read) }
+        remote(a, m, if (read) A_READ else A_UNREAD)
     }
 
     override suspend fun archive(key: String) = withAccount(key) { a, m, p ->
         messages.setFolder(key, Folder.ARCHIVE.name)
         messages.setSnooze(key, null)
-        runCatching { p.archive(a, m) }.getOrNull()?.let { messages.setFolderAndRemote(key, Folder.ARCHIVE.name, it) }
+        remote(a, m, A_ARCHIVE)
     }
 
     override suspend fun trash(key: String) = withAccount(key) { a, m, p ->
         messages.setFolder(key, Folder.TRASH.name)
         messages.setSnooze(key, null)
-        runCatching { p.trash(a, m) }.getOrNull()?.let { messages.setFolderAndRemote(key, Folder.TRASH.name, it) }
+        remote(a, m, A_TRASH)
     }
 
     override suspend fun move(key: String, target: MoveTarget) = when (target) {
@@ -298,7 +385,7 @@ class MailRepositoryImpl @Inject constructor(
 
     override suspend fun unsnooze(key: String) {
         messages.setSnooze(key, null)
-        messages.setRead(key, false)
+        setRead(key, false) // also marks it unread on Gmail/Yahoo so the next sync doesn't flip it back
         scheduler.cancelSnooze(key)
     }
 
@@ -307,6 +394,10 @@ class MailRepositoryImpl @Inject constructor(
 
     override suspend fun unsubscribe(key: String): UnsubscribeOutcome {
         val m = messages.getByKey(key) ?: return UnsubscribeOutcome.Failed("Message not found")
+        // Unsubscribing from a scam just confirms your address is live.
+        EmailSafety.suspiciousReason(m.fromName, m.fromEmail, m.subject, m.bodyText, m.bodyHtml, m.listUnsubscribe != null)?.let {
+            return UnsubscribeOutcome.Failed("Not unsubscribing — this email looks suspicious, and unsubscribing would confirm your address. Delete it instead.")
+        }
         val opts = UnsubscribeParser.parse(m.listUnsubscribe, m.listUnsubscribePost)
             ?: return UnsubscribeOutcome.Failed("This sender didn't include an unsubscribe link")
         if (opts.oneClick && opts.url != null) {
@@ -375,9 +466,13 @@ class MailRepositoryImpl @Inject constructor(
             // Local first so the inbox updates instantly, then push to the server in bulk.
             db.withTransaction { entities.forEach { messages.setFolder(it.msgKey, folder) } }
             done += entities.size
-            runCatching { provider(account).cleanMany(account, entities, trash) }
-                .onSuccess { moved -> moved.forEach { (key, rid) -> if (rid != null) messages.setFolderAndRemote(key, folder, rid) } }
-                .onFailure { accounts.setStatus(account.id, account.needsReauth, "Auto-clean: ${it.message?.take(120)}") }
+            try {
+                val moved = provider(account).cleanMany(account, entities, trash)
+                moved.forEach { (key, rid) -> if (rid != null) messages.setFolderAndRemote(key, folder, rid) }
+            } catch (e: Exception) {
+                // Whole batch failed (offline, rate limit): queue each message for retry.
+                entities.forEach { enqueue(account.id, it.msgKey, if (trash) A_TRASH else A_ARCHIVE) }
+            }
         }
         return done
     }

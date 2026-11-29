@@ -55,6 +55,9 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         private const val INITIAL_INBOX = 120
         private const val INITIAL_SENT = 60
         private const val RECONCILE_WINDOW = 300
+        private const val BACKFILL_PAGE = 100
+        private const val BACKFILL_SCAN = 600L
+        private const val BACKFILL_LIMIT = 1500
         private val EXTRA_HEADERS = arrayOf(
             "Message-ID", "In-Reply-To", "References", "List-Unsubscribe", "List-Unsubscribe-Post",
             "Precedence", "List-Id",
@@ -128,6 +131,32 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 val d = (m.receivedDate ?: m.sentDate)?.time
                 if (d != null && d < windowSince) windowSince = d
             }
+
+            // Gradually download older inbox mail (newest first) so search covers more history.
+            val validityChanged = inValidity != account.yahooInboxValidity
+            var low = if (validityChanged) 0L else account.yahooInboxLowUid
+            var backfillCount = if (validityChanged) 0 else account.backfillCount
+            var backfillDone = if (validityChanged) false else account.backfillDone
+            if (low == 0L && count > 0) {
+                low = inbox.getUID(inbox.getMessage(max(1, count - INITIAL_INBOX + 1)))
+            }
+            var older = emptyList<RawMail>()
+            if (!initial && !backfillDone) {
+                runCatching {
+                    if (low <= 1 || backfillCount >= BACKFILL_LIMIT) {
+                        backfillDone = true
+                    } else {
+                        val start = max(1L, low - BACKFILL_SCAN)
+                        val range = inbox.getMessagesByUID(start, low - 1)
+                        if (range.isNotEmpty()) inbox.fetch(range, fp)
+                        val take = range.sortedByDescending { inbox.getUID(it) }.take(BACKFILL_PAGE)
+                        older = take.mapNotNull { m -> runCatching { parse(account, inbox, m, Folder.INBOX) }.getOrNull() }
+                        backfillCount += take.size
+                        low = take.minOfOrNull { inbox.getUID(it) } ?: start
+                        if (start == 1L && take.size == range.size) backfillDone = true
+                    }
+                }
+            }
             inbox.close(false)
 
             val sent = store.getFolder(SENT) as IMAPFolder
@@ -146,7 +175,9 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 updatedAccount = account.copy(
                     yahooInboxLastUid = inLast, yahooInboxValidity = inValidity,
                     yahooSentLastUid = sentLast, yahooSentValidity = sentValidity,
+                    yahooInboxLowUid = low, backfillCount = backfillCount, backfillDone = backfillDone,
                 ),
+                backfill = older,
                 initial = initial,
                 readStates = readStates,
                 inboxPresent = if (window.isNotEmpty()) present else null,

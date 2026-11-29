@@ -3,6 +3,7 @@ package com.trimail.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -112,7 +113,14 @@ fun PillButton(
 
 /** Round icon button on an elevated tonal background. */
 @Composable
-fun DeckIconButton(icon: ImageVector, description: String, onClick: () -> Unit, modifier: Modifier = Modifier, tint: Color? = null) {
+fun DeckIconButton(
+    icon: ImageVector,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color? = null,
+    onLongClick: (() -> Unit)? = null,
+) {
     val colors = Deck.colors
     Box(
         modifier
@@ -120,7 +128,7 @@ fun DeckIconButton(icon: ImageVector, description: String, onClick: () -> Unit, 
             .clip(Deck.pillShape)
             .background(colors.elevated)
             .border(1.dp, colors.border, Deck.pillShape)
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick, onClickLabel = description),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, description, tint = tint ?: MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(20.dp))

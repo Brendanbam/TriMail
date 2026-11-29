@@ -75,6 +75,8 @@ class SyncCoordinator @Inject constructor(
     private val mutex = Mutex()
 
     suspend fun run(): List<String> = mutex.withLock {
+        // Push queued changes first so the sync below doesn't overwrite them with stale server state.
+        runCatching { repo.replayPending() }
         val summary = repo.syncAll()
         val accountList = accounts.getAccounts()
         val s = settings.current()

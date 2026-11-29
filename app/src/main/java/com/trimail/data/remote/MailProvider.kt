@@ -58,6 +58,8 @@ data class SyncResult(
     /** IMAP only: remote ids currently in the server inbox window, used to detect archives made elsewhere. */
     val inboxPresent: Set<String>? = null,
     val inboxWindowSince: Long? = null,
+    /** Older inbox mail downloaded a little at a time after the first sync; never notifies. */
+    val backfill: List<RawMail> = emptyList(),
 )
 
 interface MailProvider {

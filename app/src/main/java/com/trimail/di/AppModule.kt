@@ -33,7 +33,10 @@ object AppModule {
     @Provides @Singleton
     fun database(@ApplicationContext context: Context): TriMailDatabase =
         Room.databaseBuilder(context, TriMailDatabase::class.java, "trimail.db")
-            .fallbackToDestructiveMigration()
+            // Real migrations keep accounts and mail across updates. Only a downgrade (installing an
+            // older APK over a newer one) may rebuild the database.
+            .addMigrations(*TriMailDatabase.ALL_MIGRATIONS)
+            .fallbackToDestructiveMigrationOnDowngrade()
             .build()
 
     @Provides @Singleton

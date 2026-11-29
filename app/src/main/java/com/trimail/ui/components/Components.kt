@@ -20,6 +20,8 @@ import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.QuestionAnswer
 import com.trimail.ui.theme.Deck
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.trimail.domain.classify.EmailSafety
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -207,7 +209,7 @@ fun MessageRow(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (unread) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+                Box(Modifier.size(8.dp).clip(CircleShape).background(accent).semantics { contentDescription = "Unread" })
                 Spacer(Modifier.width(6.dp))
             }
             Text(
@@ -219,11 +221,11 @@ fun MessageRow(
                 modifier = Modifier.weight(1f),
             )
             if (m.pinned) {
-                Icon(Icons.Default.PushPin, null, Modifier.size(14.dp), tint = accent)
+                Icon(Icons.Default.PushPin, "Pinned", Modifier.size(14.dp), tint = accent)
                 Spacer(Modifier.width(4.dp))
             }
             if (m.hasAttachments) {
-                Icon(Icons.Default.AttachFile, null, Modifier.size(14.dp), tint = deck.textMuted)
+                Icon(Icons.Default.AttachFile, "Has attachment", Modifier.size(14.dp), tint = deck.textMuted)
                 Spacer(Modifier.width(4.dp))
             }
             Text(relativeTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = deck.textMuted)
@@ -374,7 +376,18 @@ enum class ImagePolicy { ALLOW_ALL, BLOCK_TRACKERS, BLOCK_ALL }
 
 private class SandboxClient(@Volatile var policy: ImagePolicy) : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-        runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, request.url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        val uri = request.url
+        val ctx = view.context
+        // Only web, email and phone links leave the app; intent:, file:, market: etc. are ignored.
+        when (uri.scheme?.lowercase()) {
+            "http", "https", "tel" -> runCatching {
+                ctx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            "mailto" -> runCatching {
+                // Compose the reply in TriMail itself.
+                ctx.startActivity(Intent(Intent.ACTION_SENDTO, uri).setPackage(ctx.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
         return true
     }
 

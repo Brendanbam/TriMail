@@ -77,6 +77,10 @@ class MailboxViewModel @Inject constructor(
         if (box.value == Mailbox.INBOX) refresh(silent = true)
     }
 
+    fun followSystemTheme() = viewModelScope.launch {
+        settingsRepo.setThemeMode(com.trimail.domain.model.ThemeMode.SYSTEM)
+    }
+
     fun setTheme(dark: Boolean) = viewModelScope.launch {
         settingsRepo.setThemeMode(if (dark) com.trimail.domain.model.ThemeMode.DARK else com.trimail.domain.model.ThemeMode.LIGHT)
     }

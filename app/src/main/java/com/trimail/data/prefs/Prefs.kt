@@ -9,8 +9,14 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.CleanAction
@@ -94,27 +100,82 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun setLastAutoClean(millis: Long) { store.edit { it[K.acLast] = millis } }
 }
 
-/** Yahoo app passwords live in EncryptedSharedPreferences backed by an Android Keystore master key. */
+/**
+ * Yahoo app passwords, encrypted with an AES-256-GCM key that lives in the Android Keystore
+ * (the key never leaves secure hardware). Replaces the deprecated androidx.security-crypto
+ * EncryptedSharedPreferences; anything stored there by older versions is migrated on first read.
+ */
 @Singleton
-class SecureStore @Inject constructor(@ApplicationContext context: Context) {
-    private val prefs: SharedPreferences by lazy {
-        val key = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
-        EncryptedSharedPreferences.create(
-            context,
-            "trimail_secure",
-            key,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
+class SecureStore @Inject constructor(@ApplicationContext private val context: Context) {
+
+    private companion object {
+        const val KEY_ALIAS = "trimail_secrets_v2"
+        const val PREFS = "trimail_secure_v2"
+        const val TRANSFORM = "AES/GCM/NoPadding"
     }
+
+    private val prefs: SharedPreferences by lazy { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun encrypt(plain: String): String {
+        val cipher = Cipher.getInstance(TRANSFORM).apply { init(Cipher.ENCRYPT_MODE, key()) }
+        val out = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(out, Base64.NO_WRAP)
+    }
+
+    private fun decrypt(stored: String): String? = runCatching {
+        val bytes = Base64.decode(stored, Base64.NO_WRAP)
+        val iv = bytes.copyOfRange(0, 12)
+        val cipher = Cipher.getInstance(TRANSFORM).apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv)) }
+        String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
+    }.getOrNull()
 
     fun putPassword(accountId: String, password: String) {
-        prefs.edit().putString("pw_$accountId", password).apply()
+        prefs.edit().putString("pw_$accountId", encrypt(password)).apply()
     }
 
-    fun password(accountId: String): String? = prefs.getString("pw_$accountId", null)
+    fun password(accountId: String): String? {
+        prefs.getString("pw_$accountId", null)?.let { return decrypt(it) }
+        return migrateLegacy(accountId)
+    }
 
     fun remove(accountId: String) {
         prefs.edit().remove("pw_$accountId").apply()
+        runCatching { legacy()?.edit()?.remove("pw_$accountId")?.apply() }
+    }
+
+    /** Reads a password saved by v1.0.x (EncryptedSharedPreferences), re-saves it in the new store, deletes the old copy. */
+    @Suppress("DEPRECATION")
+    private fun migrateLegacy(accountId: String): String? {
+        val old = runCatching { legacy() }.getOrNull() ?: return null
+        val pw = old.getString("pw_$accountId", null) ?: return null
+        putPassword(accountId, pw)
+        old.edit().remove("pw_$accountId").apply()
+        return pw
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacy(): SharedPreferences? {
+        if (!java.io.File(context.applicationInfo.dataDir, "shared_prefs/trimail_secure.xml").exists()) return null
+        val mk = androidx.security.crypto.MasterKey.Builder(context)
+            .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM).build()
+        return androidx.security.crypto.EncryptedSharedPreferences.create(
+            context, "trimail_secure", mk,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
     }
 }
