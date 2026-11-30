@@ -2,6 +2,8 @@
 
 A native Android email client (Kotlin, Jetpack Compose, Material 3) that unifies **2 Gmail accounts + 1 Yahoo Mail account** into one inbox, sorts mail into smart buckets on-device, and tracks what needs a reply and what you're waiting on.
 
+[Privacy policy](PRIVACY.md)
+
 ## Features
 
 - **Unified Inbox** with colour-coded account badges (Gmail 1 = blue, Gmail 2 = red, Yahoo = purple — editable) and a quick-filter bar: All / Gmail 1 / Gmail 2 / Yahoo.
