@@ -10,6 +10,8 @@ import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 data class KeyTracking(val msgKey: String, val tracking: String?)
+data class RecipientRow(val toList: String, val ccList: String)
+data class SenderRow(val fromName: String, val fromEmail: String, val n: Int)
 
 @Dao
 abstract class MessageDao {
@@ -318,6 +320,7 @@ abstract class MessageDao {
                 notified = e.notified || incoming.notified,
                 bodyHtml = incoming.bodyHtml ?: e.bodyHtml,
                 bodyText = incoming.bodyText.ifBlank { e.bodyText },
+                calendar = incoming.calendar ?: e.calendar,
                 // Snoozed mail stays hidden even if the server says it's in the inbox.
                 folder = incoming.folder,
             )
@@ -358,6 +361,19 @@ abstract class MessageDao {
 
     @Query("UPDATE messages SET folder = :folder WHERE accountId = :accountId AND remoteId = :remoteId AND (:onlyFrom IS NULL OR folder = :onlyFrom)")
     abstract suspend fun moveByRemoteId(accountId: String, remoteId: String, folder: String, onlyFrom: String?)
+
+    @Query("SELECT toList, ccList FROM messages WHERE isOutgoing = 1 AND (toList LIKE :like OR ccList LIKE :like) ORDER BY dateMillis DESC LIMIT 300")
+    abstract suspend fun sentRecipients(like: String): List<RecipientRow>
+
+    @Query(
+        """
+        SELECT fromName, fromEmail, COUNT(*) AS n FROM messages
+        WHERE isOutgoing = 0 AND isBulk = 0 AND listUnsubscribe IS NULL AND folder != 'SPAM'
+          AND (fromEmail LIKE :like OR fromName LIKE :like)
+        GROUP BY lower(fromEmail) ORDER BY n DESC LIMIT 30
+        """
+    )
+    abstract suspend fun senders(like: String): List<SenderRow>
 
     @Query("SELECT msgKey, tracking FROM messages WHERE tracking IS NOT NULL")
     abstract suspend fun trackedRows(): List<KeyTracking>

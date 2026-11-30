@@ -56,6 +56,36 @@ class MailboxViewModel @Inject constructor(
     val refreshing = MutableStateFlow(false)
     val prompt = MutableStateFlow<PendingPrompt?>(null)
     val selectedKey = MutableStateFlow<String?>(null)
+    /** Multi-select: long-press a card to start, tap others to add/remove. */
+    val selection = MutableStateFlow<Set<String>>(emptySet())
+
+    fun toggleSelect(key: String) { selection.value = selection.value.let { if (key in it) it - key else it + key } }
+    fun selectAll(keys: List<String>) { selection.value = keys.toSet() }
+    fun clearSelection() { selection.value = emptySet() }
+
+    enum class Bulk(val done: String) { READ("Marked read"), UNREAD("Marked unread"), ARCHIVE("Archived"), TRASH("Moved to Trash"), SPAM("Reported as spam"), NOT_SPAM("Moved to inbox") }
+
+    fun bulk(action: Bulk) {
+        val keys = selection.value.toList()
+        if (keys.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch {
+            var ok = 0
+            for (k in keys) runCatching {
+                when (action) {
+                    Bulk.READ -> repo.markThreadRead(k)
+                    Bulk.UNREAD -> repo.setRead(k, false)
+                    Bulk.ARCHIVE -> repo.archive(k)
+                    Bulk.TRASH -> repo.trash(k)
+                    Bulk.SPAM -> repo.reportSpam(k)
+                    Bulk.NOT_SPAM -> repo.notSpam(k)
+                }
+            }.onSuccess { ok++ }
+            _events.tryEmit("${action.done}: $ok conversation${if (ok == 1) "" else "s"}")
+        }
+    }
+
+    fun notSpam(key: String) = launch("Moved to inbox — not spam") { repo.notSpam(key) }
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events = _events.asSharedFlow()

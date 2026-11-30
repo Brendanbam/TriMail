@@ -5,6 +5,7 @@ import android.content.Intent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.filled.Report
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.platform.LocalDensity
@@ -147,6 +148,8 @@ fun SwipeableMessageRow(
     waiting: Boolean = false,
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
+    checked: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val currentSwipe by rememberUpdatedState(onSwipe)
     val state = rememberSwipeToDismissBoxState(
@@ -181,7 +184,7 @@ fun SwipeableMessageRow(
             }
         },
     ) {
-        MessageRow(message, account, selected, onClick, waiting = waiting, trailing = trailing)
+        MessageRow(message, account, selected, onClick, waiting = waiting, trailing = trailing, checked = checked, onLongClick = onLongClick)
     }
 }
 
@@ -197,19 +200,25 @@ fun MessageRow(
     onClick: () -> Unit,
     waiting: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
+    checked: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val deck = Deck.colors
     val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
-    val bg = if (selected) accent.copy(alpha = 0.12f).compositeOver(deck.card) else deck.card
+    val bg = when {
+        checked -> accent.copy(alpha = 0.26f).compositeOver(deck.card)
+        selected -> accent.copy(alpha = 0.12f).compositeOver(deck.card)
+        else -> deck.card
+    }
     val unread = !m.isRead
     Column(
         Modifier
             .fillMaxWidth()
             .clip(Deck.cardShape)
             .background(bg)
-            .border(1.dp, if (selected) accent.copy(alpha = 0.5f) else deck.border, Deck.cardShape)
-            .drawBehind { drawRect(accent, size = Size(4.dp.toPx(), size.height)) }
-            .clickable(onClick = onClick)
+            .border(if (checked) 2.dp else 1.dp, if (checked) accent else if (selected) accent.copy(alpha = 0.5f) else deck.border, Deck.cardShape)
+            .drawBehind { drawRect(accent, size = Size(if (checked) 8.dp.toPx() else 4.dp.toPx(), size.height)) }
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(start = 16.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

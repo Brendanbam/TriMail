@@ -33,6 +33,7 @@ enum class Mailbox(val title: String) {
     SENT("Sent"),
     ARCHIVE("Archive"),
     TRASH("Trash"),
+    SPAM("Spam"),
 }
 
 /** Where a package is in its journey, read from the shipping emails. [step] drives the progress bar. */
@@ -124,6 +125,7 @@ data class EmailMessage(
     val tracking: List<TrackingInfo>,
     val billDueDate: String?,
     val billAmount: String?,
+    val calendar: String? = null,
 ) {
     val displayFrom: String get() = fromName.ifBlank { fromEmail }
 }
@@ -228,6 +230,8 @@ data class Draft(
     /** Key of the message being replied to / forwarded (for threading headers). */
     val inReplyToKey: String? = null,
     val isForward: Boolean = false,
+    /** iCalendar METHOD:REPLY body for meeting RSVPs (sent as a text/calendar part). */
+    val calendarReply: String? = null,
 )
 
 sealed interface UnsubscribeOutcome {
@@ -237,6 +241,11 @@ sealed interface UnsubscribeOutcome {
 }
 
 /** Where a message can be "moved" to from the swipe / menu action. */
+data class Contact(val name: String, val email: String) {
+    /** What goes in the To field: "Name <email>" (just the address if the name would confuse the comma-separated list). */
+    val formatted: String get() = if (name.isBlank() || name.contains(',') || name.contains('<')) email else "$name <$email>"
+}
+
 sealed interface MoveTarget {
     data class ToCategory(val category: Category) : MoveTarget
     data object ToArchive : MoveTarget

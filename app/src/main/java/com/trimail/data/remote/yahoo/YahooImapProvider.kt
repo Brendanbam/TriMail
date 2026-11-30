@@ -213,6 +213,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
         var text: String? = null
         var html: String? = null
+        var calendar: String? = null
         val attachments = mutableListOf<RawAttachment>()
         fun walk(p: Part, path: String) {
             val filename = runCatching { p.fileName?.let { MimeUtility.decodeText(it) } }.getOrNull()
@@ -222,6 +223,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                     val mp = p.content as Multipart
                     for (i in 0 until mp.count) walk(mp.getBodyPart(i), if (path.isEmpty()) "$i" else "$path.$i")
                 }
+                p.isMimeType("text/calendar") && calendar == null && filename == null -> calendar = readText(p)
                 filename != null || Part.ATTACHMENT.equals(disposition, ignoreCase = true) -> attachments += RawAttachment(
                     filename ?: "attachment",
                     p.contentType.substringBefore(';').trim().lowercase(),
@@ -265,6 +267,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
             references = references,
             isBulk = precedence == "bulk" || precedence == "list" || header(m, "List-Id") != null,
             providerHint = null,
+            calendar = calendar,
         )
     }
 
@@ -416,6 +419,8 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         }.getOrNull()
             ?: listOf("Bulk", "Bulk Mail", "Spam", "Junk").firstOrNull { runCatching { store.getFolder(it).exists() }.getOrDefault(false) }
             ?: "Bulk"
+
+    override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, INBOX)
 
     override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
         val name = junkName ?: withContext(Dispatchers.IO) { withStore(account) { findJunk(it) } }.also { junkName = it }

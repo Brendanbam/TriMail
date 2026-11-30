@@ -45,6 +45,12 @@ interface MailRepository {
     suspend fun reportSpam(key: String)
     /** Blocks the sender (future mail goes to spam) and reports this conversation. Returns the blocked address. */
     suspend fun blockSender(key: String): String?
+    /** Moves a conversation out of spam back to the inbox (and unblocks the sender). */
+    suspend fun notSpam(key: String)
+    /** Addresses you've written to or heard from, best matches first, for To/Cc autocomplete. */
+    suspend fun suggestContacts(query: String): List<com.trimail.domain.model.Contact>
+    /** Sends an RSVP for the meeting invite in [key]. */
+    suspend fun rsvp(key: String, answer: com.trimail.domain.util.CalendarInvite.Companion.Rsvp)
     suspend fun move(key: String, target: MoveTarget)
     suspend fun snooze(key: String, until: Long)
     suspend fun unsnooze(key: String)

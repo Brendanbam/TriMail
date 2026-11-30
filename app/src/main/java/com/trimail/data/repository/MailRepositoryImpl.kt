@@ -91,6 +91,7 @@ class MailRepositoryImpl @Inject constructor(
         const val A_ARCHIVE = "ARCHIVE"
         const val A_TRASH = "TRASH"
         const val A_SPAM = "SPAM"
+        const val A_NOT_SPAM = "NOT_SPAM"
     }
 
     /** Re-evaluates time windows (Needs Reply / Waiting On) every 15 minutes while observed. */
@@ -115,6 +116,7 @@ class MailRepositoryImpl @Inject constructor(
         Mailbox.SENT -> messages.observeFolder(Folder.SENT.name, accountId, null).domain()
         Mailbox.ARCHIVE -> messages.observeFolder(Folder.ARCHIVE.name, accountId, category?.name).domain()
         Mailbox.TRASH -> messages.observeFolder(Folder.TRASH.name, accountId, null).domain()
+        Mailbox.SPAM -> messages.observeFolder(Folder.SPAM.name, accountId, null).domain()
         Mailbox.SNOOZED -> messages.observeSnoozed(accountId).domain()
         Mailbox.PINNED -> messages.observePinned(accountId).domain()
         Mailbox.NEEDS_REPLY -> ticker.flatMapLatest { now -> messages.observeNeedsReply(accountId, now - 30 * dayMs) }.domain()
@@ -216,6 +218,7 @@ class MailRepositoryImpl @Inject constructor(
                     com.trimail.data.remote.FolderMove.TO_INBOX -> messages.moveByRemoteId(account.id, rid, Folder.INBOX.name, null)
                     com.trimail.data.remote.FolderMove.ARCHIVE_IF_INBOX -> messages.moveByRemoteId(account.id, rid, Folder.ARCHIVE.name, Folder.INBOX.name)
                     com.trimail.data.remote.FolderMove.TO_TRASH -> messages.moveByRemoteId(account.id, rid, Folder.TRASH.name, null)
+                    com.trimail.data.remote.FolderMove.TO_SPAM -> messages.moveByRemoteId(account.id, rid, Folder.SPAM.name, null)
                 }
             }
             val present = result.inboxPresent
@@ -273,7 +276,7 @@ class MailRepositoryImpl @Inject constructor(
     /** Superseding pairs: a newer action replaces queued older ones for the same message. */
     private fun supersedes(action: String) = when (action) {
         A_READ, A_UNREAD -> listOf(A_READ, A_UNREAD)
-        else -> listOf(A_ARCHIVE, A_TRASH, A_SPAM)
+        else -> listOf(A_ARCHIVE, A_TRASH, A_SPAM, A_NOT_SPAM)
     }
 
     private suspend fun perform(a: AccountEntity, m: MessageEntity, action: String) {
@@ -284,6 +287,7 @@ class MailRepositoryImpl @Inject constructor(
             A_ARCHIVE -> p.archive(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, it) }
             A_TRASH -> p.trash(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.TRASH.name, it) }
             A_SPAM -> p.spam(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.SPAM.name, it) }
+            A_NOT_SPAM -> p.notSpam(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.INBOX.name, it) }
         }
     }
 
@@ -352,6 +356,7 @@ class MailRepositoryImpl @Inject constructor(
             tracking = PackageBillExtractor.encodeTracking(tracking),
             billDueDate = if (isBill) PackageBillExtractor.dueDate(raw.subject, text) else null,
             billAmount = if (isBill) PackageBillExtractor.amount(raw.subject, text) else null,
+            calendar = raw.calendar?.take(50_000),
         )
     }
 
@@ -474,6 +479,55 @@ class MailRepositoryImpl @Inject constructor(
 
     override suspend fun reportSpam(key: String) =
         moveConversation(key, Folder.SPAM, A_SPAM) { !it.isOutgoing && it.folder != Folder.SPAM.name && it.folder != Folder.TRASH.name }
+
+    override suspend fun suggestContacts(query: String): List<com.trimail.domain.model.Contact> = withContext(Dispatchers.IO) {
+        val q = query.trim().lowercase()
+        if (q.length < 2) return@withContext emptyList()
+        val like = "%" + q.replace("%", "").replace("_", "") + "%"
+        val mine = accounts.getAll().map { it.email.lowercase() }.toSet()
+        val score = HashMap<String, Pair<String, Int>>() // email -> (best name, score)
+        fun add(name: String, email: String, points: Int) {
+            val e = email.trim().lowercase()
+            if (e.isBlank() || '@' !in e || e in mine) return
+            if (!(e.contains(q) || name.lowercase().contains(q))) return
+            if (Regex("no-?reply|donotreply|mailer-daemon|bounce").containsMatchIn(e)) return
+            val old = score[e]
+            score[e] = (if (old == null || old.first.isBlank()) name.trim() else old.first) to ((old?.second ?: 0) + points)
+        }
+        // People you've written to count most.
+        messages.sentRecipients(like).forEach { r ->
+            (Addresses.parse(r.toList) + Addresses.parse(r.ccList)).forEach { add(it.name, it.email, 3) }
+        }
+        messages.senders(like).forEach { add(it.fromName, it.fromEmail, it.n) }
+        score.entries.sortedByDescending { it.value.second }.take(6)
+            .map { com.trimail.domain.model.Contact(it.value.first, it.key) }
+    }
+
+    override suspend fun rsvp(key: String, answer: com.trimail.domain.util.CalendarInvite.Companion.Rsvp) {
+        val m = messages.getByKey(key) ?: error("Message not found")
+        val invite = com.trimail.domain.util.CalendarInvite.parse(m.calendar) ?: error("No invite in this email")
+        val organizer = invite.organizerEmail ?: error("This invite has no organizer to reply to")
+        val account = accounts.get(m.accountId) ?: error("Account not found")
+        val name = account.displayName.ifBlank { account.email }
+        val text = "$name has ${answer.verb.lowercase()} this invitation: ${invite.summary}"
+        send(
+            Draft(
+                fromAccountId = account.id, to = listOf(organizer), cc = emptyList(), bcc = emptyList(),
+                subject = "${answer.verb}: ${invite.summary}", bodyText = text, bodyHtml = HtmlText.escape(text),
+                inReplyToKey = key,
+                calendarReply = com.trimail.domain.util.CalendarInvite.reply(invite, account.email, name, answer),
+            )
+        )
+    }
+
+    override suspend fun notSpam(key: String) {
+        val m = messages.getByKey(key) ?: return
+        moveConversation(key, Folder.INBOX, A_NOT_SPAM) { it.folder == Folder.SPAM.name }
+        // Rescuing someone you'd blocked also unblocks them.
+        rules.enabled().map { it.toDomain() }
+            .filter { it.action == RuleAction.BLOCK && it.match == RuleMatch.SENDER && it.pattern.equals(m.fromEmail, true) }
+            .forEach { rules.delete(it.id) }
+    }
 
     override suspend fun blockSender(key: String): String? {
         val m = messages.getByKey(key) ?: return null

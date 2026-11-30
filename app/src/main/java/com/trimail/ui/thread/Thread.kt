@@ -40,6 +40,10 @@ import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Event
+import com.trimail.domain.util.CalendarInvite
 import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.automirrored.filled.Reply
@@ -178,6 +182,12 @@ class ThreadViewModel @Inject constructor(
 
     fun archive() = act("Archived", true) { repo.archive(it) }
     fun reportSpam() = act("Reported as spam", true) { repo.reportSpam(it) }
+    fun notSpam() = act("Moved to inbox — not spam", true) { repo.notSpam(it) }
+    fun rsvp(msgKey: String, answer: CalendarInvite.Companion.Rsvp) = viewModelScope.launch {
+        runCatching { repo.rsvp(msgKey, answer) }
+            .onSuccess { _events.tryEmit(ThreadEvent.Message("${answer.verb} — the organizer has been told")) }
+            .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Couldn't send your reply")) }
+    }
     fun blockSender() {
         val k = key.value ?: return
         viewModelScope.launch {
@@ -288,6 +298,9 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                 onMove = { showMove = true },
                 onSpam = vm::reportSpam,
                 onBlock = vm::blockSender,
+                inSpam = head?.folder == com.trimail.domain.model.Folder.SPAM,
+                onNotSpam = vm::notSpam,
+                onPrint = { printThread(ctx, head?.subject.orEmpty(), thread) },
             )
         },
         bottomBar = {
@@ -352,6 +365,20 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
             }
 
             // ---- smart extraction cards above the conversation
+            val inviteMsg = thread.lastOrNull { !it.isOutgoing && it.calendar != null }
+            val invite = remember(inviteMsg?.key, inviteMsg?.calendar) { CalendarInvite.parse(inviteMsg?.calendar) }
+            if (inviteMsg != null && invite != null) {
+                item(key = "invite") { InviteCard(invite, onRsvp = { vm.rsvp(inviteMsg.key, it) }, onAdd = { addToCalendar(ctx, invite) }) }
+            }
+            if (head.folder == com.trimail.domain.model.Folder.SPAM) {
+                item(key = "spam") {
+                    DeckCard(tint = Color(0xFFEF4444), modifier = Modifier.fillMaxWidth()) {
+                        CardHeader(Icons.Default.Report, "This conversation is in Spam", Color(0xFFEF4444))
+                        Spacer(Modifier.height(8.dp))
+                        PillButton("Not spam — move to inbox", { vm.notSpam() }, icon = Icons.Default.Inbox, color = Color(0xFF10B981), filled = true)
+                    }
+                }
+            }
             if (otp != null) {
                 item(key = "otp") {
                     val tint = Color(0xFF8B5CF6)
@@ -450,6 +477,9 @@ private fun ThreadActionBar(
     onMove: () -> Unit,
     onSpam: () -> Unit,
     onBlock: () -> Unit,
+    inSpam: Boolean,
+    onNotSpam: () -> Unit,
+    onPrint: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -482,6 +512,15 @@ private fun ThreadActionBar(
                     onClick = { menu = false; onMove() },
                 )
                 DropdownMenuItem(
+                    text = { Text("Print / save as PDF") },
+                    leadingIcon = { Icon(Icons.Default.Print, null) },
+                    onClick = { menu = false; onPrint() },
+                )
+                if (inSpam) DropdownMenuItem(
+                    text = { Text("Not spam") },
+                    leadingIcon = { Icon(Icons.Default.Inbox, null) },
+                    onClick = { menu = false; onNotSpam() },
+                ) else DropdownMenuItem(
                     text = { Text("Report spam") },
                     leadingIcon = { Icon(Icons.Default.Report, null) },
                     onClick = { menu = false; onSpam() },
@@ -626,3 +665,84 @@ fun formatSize(bytes: Long): String = when {
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
     else -> String.format("%.1f MB", bytes / 1048576.0)
 }
+
+// ---------------------------------------------------------------- meeting invites
+
+@Composable
+private fun InviteCard(invite: CalendarInvite, onRsvp: (CalendarInvite.Companion.Rsvp) -> Unit, onAdd: () -> Unit) {
+    val tint = Color(0xFF3B82F6)
+    DeckCard(tint = tint, modifier = Modifier.fillMaxWidth()) {
+        CardHeader(Icons.Default.Event, if (invite.isCancelled) "Event cancelled" else "Meeting invite", if (invite.isCancelled) Color(0xFFEF4444) else tint)
+        Spacer(Modifier.height(8.dp))
+        Text(invite.summary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(inviteWhen(invite), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
+        invite.location?.let { Text("📍 $it", style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted, modifier = Modifier.padding(top = 2.dp)) }
+        (invite.organizerName ?: invite.organizerEmail)?.let {
+            Text("Organizer: $it", style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted, modifier = Modifier.padding(top = 2.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (invite.canRsvp) {
+                PillButton("Accept", { onRsvp(CalendarInvite.Companion.Rsvp.ACCEPT) }, color = Color(0xFF10B981), filled = true)
+                PillButton("Maybe", { onRsvp(CalendarInvite.Companion.Rsvp.TENTATIVE) }, color = Color(0xFFF59E0B))
+                PillButton("Decline", { onRsvp(CalendarInvite.Companion.Rsvp.DECLINE) }, color = Color(0xFFEF4444))
+            }
+            if (!invite.isCancelled) PillButton("Add to calendar", onAdd, icon = Icons.Default.Event, color = tint)
+        }
+    }
+}
+
+private fun inviteWhen(i: CalendarInvite): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val s = java.time.Instant.ofEpochMilli(i.start).atZone(zone)
+    val day = java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d")
+    val time = java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
+    if (i.allDay) return s.format(day) + " · all day"
+    val e = i.end?.let { java.time.Instant.ofEpochMilli(it).atZone(zone) }
+    return s.format(day) + " · " + s.format(time) + (e?.let { " – " + (if (it.toLocalDate() == s.toLocalDate()) "" else it.format(day) + " ") + it.format(time) } ?: "")
+}
+
+private fun addToCalendar(ctx: android.content.Context, i: CalendarInvite) {
+    val intent = Intent(Intent.ACTION_INSERT).setData(android.provider.CalendarContract.Events.CONTENT_URI)
+        .putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, i.start)
+        .putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, i.end ?: (i.start + 60 * 60 * 1000))
+        .putExtra(android.provider.CalendarContract.EXTRA_EVENT_ALL_DAY, i.allDay)
+        .putExtra(android.provider.CalendarContract.Events.TITLE, i.summary)
+        .putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, i.location)
+        .putExtra(android.provider.CalendarContract.Events.DESCRIPTION, i.description)
+    runCatching { ctx.startActivity(intent) }
+}
+
+// ---------------------------------------------------------------- print / PDF
+
+/** Lays the conversation out as a clean page and opens Android's print dialog (which has "Save as PDF"). */
+private fun printThread(ctx: android.content.Context, subject: String, thread: List<com.trimail.domain.model.EmailMessage>) {
+    if (thread.isEmpty()) return
+    val esc = com.trimail.domain.util.HtmlText::escape
+    val body = thread.joinToString("<hr style=\"border:none;border-top:1px solid #ccc;margin:24px 0\">") { m ->
+        val content = m.bodyHtml?.let { com.trimail.domain.classify.EmailSafety.stripTrackers(it).first }
+            ?: "<pre style=\"white-space:pre-wrap;font-family:inherit\">${esc(m.bodyText)}</pre>"
+        "<div style=\"font-size:12px;color:#555;margin-bottom:12px\"><b>${esc(m.displayFrom)}</b> &lt;${esc(m.fromEmail)}&gt;<br>" +
+            "${esc(fullTime(m.dateMillis))}<br>To: ${esc(m.to.joinToString())}</div>$content"
+    }
+    val html = """<!doctype html><html><head><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'">
+        <style>body{font-family:sans-serif;color:#111;margin:24px} img{max-width:100%!important;height:auto!important} table{max-width:100%!important}</style>
+        </head><body><h2 style="margin-top:0">${esc(subject.ifBlank { "(no subject)" })}</h2>$body</body></html>"""
+    val web = android.webkit.WebView(ctx)
+    web.settings.javaScriptEnabled = false
+    web.settings.allowFileAccess = false
+    web.webViewClient = object : android.webkit.WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest) = true
+        override fun onPageFinished(view: android.webkit.WebView, url: String?) {
+            val pm = ctx.getSystemService(android.content.Context.PRINT_SERVICE) as? android.print.PrintManager ?: return
+            val name = subject.ifBlank { "Email" }.replace(Regex("[^\\w .-]"), "").take(60).ifBlank { "Email" }
+            runCatching { pm.print(name, view.createPrintDocumentAdapter(name), android.print.PrintAttributes.Builder().build()) }
+            printing.remove(view)
+        }
+    }
+    printing += web // keep it alive until the print dialog has the document
+    web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+}
+
+private val printing = mutableListOf<android.webkit.WebView>()

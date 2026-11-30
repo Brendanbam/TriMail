@@ -88,6 +88,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.material.icons.automirrored.filled.Undo
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
@@ -112,6 +115,11 @@ data class ComposeState(
     val error: String? = null,
     val done: Boolean = false,
     val ready: Boolean = false,
+    /** Seconds left before the email actually goes (Undo send window); null when not counting down. */
+    val countdown: Int? = null,
+    /** Address suggestions for the field being typed in ("to" / "cc" / "bcc"). */
+    val suggestFor: String? = null,
+    val suggestions: List<com.trimail.domain.model.Contact> = emptyList(),
 )
 
 @HiltViewModel
@@ -179,6 +187,45 @@ class ComposeViewModel @Inject constructor(
 
     fun update(f: (ComposeState) -> ComposeState) = state.update(f)
 
+    private var suggestJob: kotlinx.coroutines.Job? = null
+
+    /** Updates a recipient field and looks up matches for the address being typed (the part after the last comma). */
+    fun typeRecipients(field: String, value: String) {
+        state.update {
+            when (field) { "cc" -> it.copy(cc = value); "bcc" -> it.copy(bcc = value); else -> it.copy(to = value) }
+        }
+        val token = value.substringAfterLast(',').substringAfterLast(';').trim()
+        suggestJob?.cancel()
+        if (token.length < 2) { state.update { it.copy(suggestFor = null, suggestions = emptyList()) }; return }
+        suggestJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(120)
+            val found = runCatching { repo.suggestContacts(token) }.getOrDefault(emptyList())
+            state.update { it.copy(suggestFor = field, suggestions = found) }
+        }
+    }
+
+    fun pickSuggestion(c: com.trimail.domain.model.Contact) {
+        val s = state.value
+        val field = s.suggestFor ?: return
+        val current = when (field) { "cc" -> s.cc; "bcc" -> s.bcc; else -> s.to }
+        val cut = maxOf(current.lastIndexOf(','), current.lastIndexOf(';'))
+        val head = if (cut >= 0) current.substring(0, cut + 1) + " " else ""
+        val next = head + c.formatted + ", "
+        state.update {
+            when (field) { "cc" -> it.copy(cc = next); "bcc" -> it.copy(bcc = next); else -> it.copy(to = next) }
+                .copy(suggestFor = null, suggestions = emptyList())
+        }
+    }
+
+    private var sendJob: kotlinx.coroutines.Job? = null
+
+    /** Cancels a send during the Undo window; the message stays open for editing. */
+    fun undoSend() {
+        sendJob?.cancel()
+        sendJob = null
+        state.update { it.copy(countdown = null) }
+    }
+
     fun addFiles(uris: List<Uri>) {
         val picked = uris.mapNotNull { uri ->
             runCatching {
@@ -201,11 +248,29 @@ class ComposeViewModel @Inject constructor(
     private fun split(s: String) = s.split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
 
     fun send(body: String) {
+        val s0 = state.value
+        if (s0.fromId == null) return state.update { it.copy(error = "Add an account first") }
+        if (split(s0.to).isEmpty()) return state.update { it.copy(error = "Add at least one recipient") }
+        if (sendJob != null) return
+        // Undo send: a short countdown before anything leaves the phone.
+        sendJob = viewModelScope.launch {
+            for (left in UNDO_SECONDS downTo 1) {
+                state.update { it.copy(countdown = left) }
+                kotlinx.coroutines.delay(1000)
+            }
+            state.update { it.copy(countdown = null) }
+            sendNow(body)
+            sendJob = null
+        }
+    }
+
+    private companion object { const val UNDO_SECONDS = 5 }
+
+    private suspend fun sendNow(body: String) {
         val s = state.value
-        val from = s.fromId ?: return state.update { it.copy(error = "Add an account first") }
-        if (split(s.to).isEmpty()) return state.update { it.copy(error = "Add at least one recipient") }
+        val from = s.fromId ?: return
         state.update { it.copy(sending = true, error = null) }
-        viewModelScope.launch {
+        run {
             runCatching {
                 val files = withContext(Dispatchers.IO) {
                     s.files.map { f ->
@@ -244,6 +309,7 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
         }
     }
     LaunchedEffect(s.done) { if (s.done) onDone() }
+    androidx.activity.compose.BackHandler(enabled = s.countdown != null || s.sending) {}
     LaunchedEffect(s.error) { s.error?.let { snackbar.showSnackbar(it); vm.update { st -> st.copy(error = null) } } }
 
     fun wrap(prefix: String, suffix: String = prefix) {
@@ -279,13 +345,16 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                DeckIconButton(Icons.Default.Close, "Discard", onDone)
+                // During the Undo window, leaving would cancel the send, so Close/back wait for it.
+                DeckIconButton(Icons.Default.Close, "Discard", { if (s.countdown == null && !s.sending) onDone() })
                 Text(
                     if (s.replyKey != null && !s.isForward) "Reply" else if (s.isForward) "Forward" else "New message",
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f),
                 )
                 DeckIconButton(Icons.Default.AttachFile, "Attach", { picker.launch("*/*") })
-                if (s.sending) {
+                if (s.countdown != null) {
+                    PillButton("Undo · ${s.countdown}", { vm.undoSend() }, icon = Icons.AutoMirrored.Filled.Undo, color = Color(0xFFF59E0B), filled = true)
+                } else if (s.sending) {
                     Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) }
                 } else {
                     PillButton("Send", { vm.send(body.text) }, icon = Icons.AutoMirrored.Filled.Send, color = accent, filled = true)
@@ -313,22 +382,25 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
-                    value = s.to, onValueChange = { v -> vm.update { it.copy(to = v) } },
+                    value = s.to, onValueChange = { v -> vm.typeRecipients("to", v) },
                     label = { Text("To") }, singleLine = true, modifier = Modifier.weight(1f),
                     shape = Deck.cardShape, colors = fieldColors,
                 )
                 Spacer(Modifier.width(8.dp))
                 PillButton("Cc/Bcc", { vm.update { it.copy(showCc = !it.showCc) } }, color = deck.textMuted, filled = false)
             }
+            if (s.suggestFor == "to") Suggestions(s.suggestions, vm::pickSuggestion)
             if (s.showCc) {
                 OutlinedTextField(
-                    value = s.cc, onValueChange = { v -> vm.update { it.copy(cc = v) } }, label = { Text("Cc") },
+                    value = s.cc, onValueChange = { v -> vm.typeRecipients("cc", v) }, label = { Text("Cc") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
                 )
+                if (s.suggestFor == "cc") Suggestions(s.suggestions, vm::pickSuggestion)
                 OutlinedTextField(
-                    value = s.bcc, onValueChange = { v -> vm.update { it.copy(bcc = v) } }, label = { Text("Bcc") },
+                    value = s.bcc, onValueChange = { v -> vm.typeRecipients("bcc", v) }, label = { Text("Bcc") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
                 )
+                if (s.suggestFor == "bcc") Suggestions(s.suggestions, vm::pickSuggestion)
             }
             OutlinedTextField(
                 value = s.subject, onValueChange = { v -> vm.update { it.copy(subject = v) } }, label = { Text("Subject") },
@@ -381,6 +453,22 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Address suggestions under a recipient field: tap one to add it. */
+@Composable
+private fun Suggestions(list: List<com.trimail.domain.model.Contact>, onPick: (com.trimail.domain.model.Contact) -> Unit) {
+    if (list.isEmpty()) return
+    DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 6.dp) {
+        list.forEach { c ->
+            Column(
+                Modifier.fillMaxWidth().clip(Deck.cardShape).clickable { onPick(c) }.padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Text(c.name.ifBlank { c.email }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                if (c.name.isNotBlank()) Text(c.email, style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted, maxLines = 1)
             }
         }
     }

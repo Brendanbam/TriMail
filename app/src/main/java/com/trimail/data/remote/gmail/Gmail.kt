@@ -291,7 +291,7 @@ class GmailProvider @Inject constructor(
                         "UNREAD" -> reads[id] = false
                         "INBOX" -> { moves[id] = com.trimail.data.remote.FolderMove.TO_INBOX; added += id }
                         "TRASH" -> moves[id] = com.trimail.data.remote.FolderMove.TO_TRASH
-                        "SPAM" -> deleted += id
+                        "SPAM" -> moves[id] = com.trimail.data.remote.FolderMove.TO_SPAM
                     }
                 }
                 ho.arr("labelsRemoved").forEach { rec ->
@@ -384,6 +384,7 @@ class GmailProvider @Inject constructor(
 
         var text: String? = null
         var html: String? = null
+        var calendar: String? = null
         val attachments = mutableListOf<RawAttachment>()
         fun walk(part: JsonObject) {
             val mime = part.str("mimeType").orEmpty().lowercase()
@@ -398,6 +399,8 @@ class GmailProvider @Inject constructor(
                 )
                 mime == "text/plain" && text == null -> text = String(decode(body?.str("data")), charsetOf(part))
                 mime == "text/html" && html == null -> html = String(decode(body?.str("data")), charsetOf(part))
+                mime == "text/calendar" && calendar == null && body?.str("data") != null ->
+                    calendar = String(decode(body.str("data")), charsetOf(part))
             }
         }
         walk(payload)
@@ -438,6 +441,7 @@ class GmailProvider @Inject constructor(
             isBulk = headers["precedence"]?.lowercase()?.let { it == "bulk" || it == "list" } == true ||
                 headers.containsKey("list-id"),
             providerHint = labels.firstOrNull { it.startsWith("CATEGORY_") },
+            calendar = calendar,
         )
     }
 
@@ -462,6 +466,11 @@ class GmailProvider @Inject constructor(
     override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
         // Same as Gmail's "Report spam": also teaches Gmail's filter about this sender.
         modify(account, msg.remoteId, listOf("SPAM"), listOf("INBOX"))
+        return null
+    }
+
+    override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? {
+        modify(account, msg.remoteId, listOf("INBOX"), listOf("SPAM"))
         return null
     }
 

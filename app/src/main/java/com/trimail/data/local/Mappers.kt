@@ -42,6 +42,7 @@ fun MessageEntity.toDomain() = EmailMessage(
     tracking = PackageBillExtractor.decodeTracking(tracking),
     billDueDate = billDueDate,
     billAmount = billAmount,
+    calendar = calendar,
 )
 
 fun AccountEntity.toDomain() = MailAccount(

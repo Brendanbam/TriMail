@@ -93,6 +93,8 @@ data class MessageEntity(
     val billAmount: String? = null,
     val followUpDismissed: Boolean = false,
     val notified: Boolean = false,
+    /** iCalendar text of a meeting invite (text/calendar part), if the email carried one. */
+    val calendar: String? = null,
 )
 
 /** External-content FTS4 index kept in sync with [MessageEntity] by Room-generated triggers. */
@@ -138,7 +140,7 @@ const val LIGHT_COLUMNS = "id, msgKey, accountId, remoteId, remoteThreadId, thre
     "toList, ccList, subject, snippet, '' AS bodyText, NULL AS bodyHtml, dateMillis, isRead, isStarred, isOutgoing, " +
     "hasAttachments, attachmentNames, category, categoryLocked, needsReply, isBulk, listUnsubscribe, listUnsubscribePost, " +
     "messageIdHeader, inReplyTo, referencesHeader, snoozedUntil, pinned, muted, labels, tracking, billDueDate, billAmount, " +
-    "followUpDismissed, notified"
+    "followUpDismissed, notified, NULL AS calendar"
 
 /** Same as [LIGHT_COLUMNS] but qualified with the `messages.` table name, for joins. */
 const val LIGHT_COLUMNS_Q = "messages.id, messages.msgKey, messages.accountId, messages.remoteId, messages.remoteThreadId, " +
@@ -148,7 +150,7 @@ const val LIGHT_COLUMNS_Q = "messages.id, messages.msgKey, messages.accountId, m
     "messages.categoryLocked, messages.needsReply, messages.isBulk, messages.listUnsubscribe, messages.listUnsubscribePost, " +
     "messages.messageIdHeader, messages.inReplyTo, messages.referencesHeader, messages.snoozedUntil, messages.pinned, " +
     "messages.muted, messages.labels, messages.tracking, messages.billDueDate, messages.billAmount, " +
-    "messages.followUpDismissed, messages.notified"
+    "messages.followUpDismissed, messages.notified, NULL AS calendar"
 
 data class SenderStatRow(
     val fromEmail: String,

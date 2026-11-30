@@ -65,6 +65,10 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.MarkEmailUnread
+import androidx.compose.material.icons.filled.MarkEmailRead
+import androidx.compose.material.icons.filled.Report
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -135,6 +139,7 @@ private fun Mailbox.icon(): ImageVector = when (this) {
     Mailbox.SENT -> Icons.AutoMirrored.Filled.Send
     Mailbox.ARCHIVE -> Icons.Default.Archive
     Mailbox.TRASH -> Icons.Default.Delete
+    Mailbox.SPAM -> Icons.Default.Report
     else -> radar.firstOrNull { it.box == this }?.icon ?: Icons.Default.Inbox
 }
 
@@ -146,6 +151,7 @@ private class RowEnv(
     val accounts: Map<String, MailAccount>,
     val selectedKey: String?,
     val onCompose: ComposeNav,
+    val selection: Set<String>,
     val onOpen: (String) -> Unit,
 )
 
@@ -168,6 +174,8 @@ fun MailboxScreen(
     val refreshing by vm.refreshing.collectAsState()
     val prompt by vm.prompt.collectAsState()
     val selectedKey by vm.selectedKey.collectAsState()
+    val selection by vm.selection.collectAsState()
+    androidx.activity.compose.BackHandler(enabled = selection.isNotEmpty()) { vm.clearSelection() }
 
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -191,12 +199,18 @@ fun MailboxScreen(
         null -> Unit
     }
 
-    val env = RowEnv(vm, box, settings, accountMap, selectedKey, onCompose) { vm.selectedKey.value = it }
+    val env = RowEnv(vm, box, settings, accountMap, selectedKey, onCompose, selection) { vm.selectedKey.value = it }
 
     Scaffold(
         containerColor = Deck.colors.background,
         topBar = {
-            CommandBar(
+            if (selection.isNotEmpty()) SelectionBar(
+                count = selection.size,
+                inSpam = box == Mailbox.SPAM,
+                onClose = vm::clearSelection,
+                onSelectAll = { vm.selectAll(messages.map { it.key }) },
+                onAction = vm::bulk,
+            ) else CommandBar(
                 query = query,
                 onQuery = { vm.query.value = it },
                 refreshing = refreshing,
@@ -245,6 +259,43 @@ fun MailboxScreen(
             }
 
             ThreadOverlay(selectedKey, wide, onClose = { vm.selectedKey.value = null }, onCompose = onCompose)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- multi-select
+
+@Composable
+private fun SelectionBar(
+    count: Int,
+    inSpam: Boolean,
+    onClose: () -> Unit,
+    onSelectAll: () -> Unit,
+    onAction: (MailboxViewModel.Bulk) -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Deck.colors.elevated)
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        DeckIconButton(Icons.Default.Close, "Cancel selection", onClose)
+        Text("$count selected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        DeckIconButton(Icons.Default.Archive, "Archive", { onAction(MailboxViewModel.Bulk.ARCHIVE) })
+        DeckIconButton(Icons.Default.Delete, "Delete", { onAction(MailboxViewModel.Bulk.TRASH) })
+        DeckIconButton(Icons.Default.MarkEmailRead, "Mark read", { onAction(MailboxViewModel.Bulk.READ) })
+        Box {
+            DeckIconButton(Icons.Default.MoreVert, "More", { menu = true })
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Select all") }, leadingIcon = { Icon(Icons.Default.SelectAll, null) }, onClick = { menu = false; onSelectAll() })
+                DropdownMenuItem(text = { Text("Mark unread") }, leadingIcon = { Icon(Icons.Default.MarkEmailUnread, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.UNREAD) })
+                if (inSpam) DropdownMenuItem(text = { Text("Not spam") }, leadingIcon = { Icon(Icons.Default.Inbox, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.NOT_SPAM) })
+                else DropdownMenuItem(text = { Text("Report spam") }, leadingIcon = { Icon(Icons.Default.Report, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.SPAM) })
+            }
         }
     }
 }
@@ -325,7 +376,7 @@ private fun CommandBar(
                 tint = if (needsReauth) Color(0xFFF43F5E) else null,
             )
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                listOf(Mailbox.SENT, Mailbox.ARCHIVE, Mailbox.TRASH).forEach { b ->
+                listOf(Mailbox.SENT, Mailbox.ARCHIVE, Mailbox.TRASH, Mailbox.SPAM).forEach { b ->
                     DropdownMenuItem(
                         text = { Text(b.title) }, leadingIcon = { Icon(b.icon(), null) },
                         onClick = { menu = false; onSelectBox(b) },
@@ -720,7 +771,9 @@ private fun DeckMessage(m: EmailMessage, env: RowEnv) {
         swipeRight = env.settings.swipeRight,
         selected = m.key == env.selectedKey,
         onSwipe = { env.vm.onSwipe(m, it) },
-        onClick = { env.onOpen(m.key) },
+        onClick = { if (env.selection.isNotEmpty()) env.vm.toggleSelect(m.key) else env.onOpen(m.key) },
+        checked = m.key in env.selection,
+        onLongClick = { env.vm.toggleSelect(m.key) },
         waiting = env.box == Mailbox.WAITING_ON,
         trailing = { Trailing(env, m) },
     )
@@ -744,6 +797,9 @@ private fun Trailing(env: RowEnv, m: EmailMessage) {
         }
         Mailbox.SNOOZED -> Row(Modifier.padding(top = 10.dp)) {
             PillButton("Unsnooze now", { vm.unsnooze(m.key) }, color = Color(0xFFF59E0B))
+        }
+        Mailbox.SPAM -> Row(Modifier.padding(top = 10.dp)) {
+            PillButton("Not spam", { vm.notSpam(m.key) }, icon = Icons.Default.Inbox, color = Color(0xFF10B981))
         }
         Mailbox.INBOX -> if (m.category == Category.NEWSLETTERS && m.listUnsubscribe != null) {
             Row(Modifier.padding(top = 10.dp)) {

@@ -44,6 +44,8 @@ data class RawMail(
     val references: String?,
     val isBulk: Boolean,
     val providerHint: String?,
+    /** text/calendar part (meeting invite), if any. */
+    val calendar: String? = null,
 )
 
 data class RawAttachment(val filename: String, val mimeType: String, val size: Long, val remotePartId: String)
@@ -68,7 +70,7 @@ data class SyncResult(
     val incomplete: String? = null,
 )
 
-enum class FolderMove { TO_INBOX, ARCHIVE_IF_INBOX, TO_TRASH }
+enum class FolderMove { TO_INBOX, ARCHIVE_IF_INBOX, TO_TRASH, TO_SPAM }
 
 /** Answers "which of these remote ids do we already have?" so providers skip re-downloading them. */
 fun interface KnownIds {
@@ -83,6 +85,8 @@ interface MailProvider {
     suspend fun trash(account: AccountEntity, msg: MessageEntity): String?
     /** Reports spam on the server (Gmail SPAM label / Yahoo Bulk folder). Returns a new remote id if one was assigned. */
     suspend fun spam(account: AccountEntity, msg: MessageEntity): String?
+    /** Moves a message back from spam to the inbox. Returns a new remote id if one was assigned. */
+    suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String?
     /** Sends and returns the sent message so it can be stored locally (for threading + Waiting On). */
     suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail
     suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray
@@ -162,6 +166,10 @@ object MimeComposer {
         val alternative = MimeMultipart("alternative").apply {
             addBodyPart(MimeBodyPart().apply { setText(draft.bodyText, "UTF-8") })
             addBodyPart(MimeBodyPart().apply { setContent(draft.bodyHtml, "text/html; charset=UTF-8") })
+            // Meeting RSVP: calendars read this part and update the organizer's event automatically.
+            draft.calendarReply?.let { ics ->
+                addBodyPart(MimeBodyPart().apply { setContent(ics, "text/calendar; method=REPLY; charset=UTF-8") })
+            }
         }
         if (draft.attachments.isEmpty()) {
             msg.setContent(alternative)
