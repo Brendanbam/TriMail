@@ -459,6 +459,12 @@ class GmailProvider @Inject constructor(
         return null
     }
 
+    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
+        // Same as Gmail's "Report spam": also teaches Gmail's filter about this sender.
+        modify(account, msg.remoteId, listOf("SPAM"), listOf("INBOX"))
+        return null
+    }
+
     override suspend fun trash(account: AccountEntity, msg: MessageEntity): String? {
         withToken(account) { token -> api.post(token, "/messages/${msg.remoteId}/trash") }
         return null

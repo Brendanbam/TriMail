@@ -90,6 +90,7 @@ class MailRepositoryImpl @Inject constructor(
         const val A_UNREAD = "UNREAD"
         const val A_ARCHIVE = "ARCHIVE"
         const val A_TRASH = "TRASH"
+        const val A_SPAM = "SPAM"
     }
 
     /** Re-evaluates time windows (Needs Reply / Waiting On) every 15 minutes while observed. */
@@ -196,13 +197,15 @@ class MailRepositoryImpl @Inject constructor(
         }
         val remoteArchive = mutableListOf<MessageEntity>()
         val remoteRead = mutableListOf<MessageEntity>()
+        val remoteSpam = mutableListOf<MessageEntity>()
 
         db.withTransaction {
             for (raw in result.messages) {
-                val (entity, isNew, archive, read) = store(raw, notified = result.initial, ruleList)
-                if (isNew && !result.initial) {
-                    if (archive) remoteArchive += entity
-                    if (read) remoteRead += entity
+                val st = store(raw, notified = result.initial, ruleList)
+                if (st.isNew && !result.initial) {
+                    if (st.spam) remoteSpam += st.entity
+                    else if (st.archive) remoteArchive += st.entity
+                    if (st.read && !st.spam) remoteRead += st.entity
                 }
             }
             // Chunked: SQLite caps how many values one IN (...) may hold.
@@ -231,6 +234,7 @@ class MailRepositoryImpl @Inject constructor(
         // Rule side-effects that must reach the server (queued for retry if they fail).
         remoteRead.forEach { remote(account, it, A_READ) }
         remoteArchive.forEach { remote(account, it, A_ARCHIVE) }
+        remoteSpam.forEach { remote(account, it, A_SPAM) }
         // Partial sync: everything downloaded so far is saved; report why the rest is pending.
         result.incomplete?.let { throw java.io.IOException(it) }
     }
@@ -252,15 +256,16 @@ class MailRepositoryImpl @Inject constructor(
         return added
     }
 
-    private data class Stored(val entity: MessageEntity, val isNew: Boolean, val archive: Boolean, val read: Boolean)
+    private data class Stored(val entity: MessageEntity, val isNew: Boolean, val archive: Boolean, val read: Boolean, val spam: Boolean)
 
     private suspend fun store(raw: RawMail, notified: Boolean, ruleList: List<SenderRule>): Stored {
-        val (entity, archive, read) = applyRules(classify(raw).copy(notified = notified), ruleList)
+        val r = applyRules(classify(raw).copy(notified = notified), ruleList)
+        val entity = r.entity
         val isNew = messages.upsertMerging(entity)
         attachments.insertIfMissing(raw.key, raw.attachments.map {
             AttachmentEntity(messageKey = raw.key, filename = it.filename, mimeType = it.mimeType, size = it.size, remotePartId = it.remotePartId)
         })
-        return Stored(entity, isNew, archive, read)
+        return Stored(entity, isNew, r.archive, r.read, r.spam)
     }
 
     // ------------------------------------------------------------------ server actions + retry queue
@@ -268,7 +273,7 @@ class MailRepositoryImpl @Inject constructor(
     /** Superseding pairs: a newer action replaces queued older ones for the same message. */
     private fun supersedes(action: String) = when (action) {
         A_READ, A_UNREAD -> listOf(A_READ, A_UNREAD)
-        else -> listOf(A_ARCHIVE, A_TRASH)
+        else -> listOf(A_ARCHIVE, A_TRASH, A_SPAM)
     }
 
     private suspend fun perform(a: AccountEntity, m: MessageEntity, action: String) {
@@ -278,6 +283,7 @@ class MailRepositoryImpl @Inject constructor(
             A_UNREAD -> p.setRead(a, m, false)
             A_ARCHIVE -> p.archive(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.ARCHIVE.name, it) }
             A_TRASH -> p.trash(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.TRASH.name, it) }
+            A_SPAM -> p.spam(a, m)?.let { messages.setFolderAndRemote(m.msgKey, Folder.SPAM.name, it) }
         }
     }
 
@@ -350,11 +356,14 @@ class MailRepositoryImpl @Inject constructor(
     }
 
     /** Returns (updated entity, needs remote archive, needs remote mark-read). */
-    private fun applyRules(m: MessageEntity, ruleList: List<SenderRule>): Triple<MessageEntity, Boolean, Boolean> {
-        if (m.isOutgoing) return Triple(m, false, false)
+    private data class RuleResult(val entity: MessageEntity, val archive: Boolean, val read: Boolean, val spam: Boolean)
+
+    private fun applyRules(m: MessageEntity, ruleList: List<SenderRule>): RuleResult {
+        if (m.isOutgoing) return RuleResult(m, false, false, false)
         var e = m
         var archive = false
         var read = false
+        var spam = false
         for (r in ruleList.filter { RulesEngine.matches(it, m.fromEmail) }) {
             when (r.action) {
                 RuleAction.LABEL -> r.label?.takeIf { it.isNotBlank() }?.let { lbl ->
@@ -363,9 +372,15 @@ class MailRepositoryImpl @Inject constructor(
                 RuleAction.ARCHIVE -> if (e.folder == Folder.INBOX.name) { e = e.copy(folder = Folder.ARCHIVE.name); archive = true }
                 RuleAction.MUTE -> { e = e.copy(muted = true, isRead = true, notified = true, needsReply = false); read = true }
                 RuleAction.PIN -> e = e.copy(pinned = true)
+                // Blocked sender: straight to spam, never notified.
+                RuleAction.BLOCK -> if (e.folder == Folder.INBOX.name || e.folder == Folder.ARCHIVE.name) {
+                    e = e.copy(folder = Folder.SPAM.name, isRead = true, notified = true, needsReply = false, pinned = false)
+                    spam = true
+                }
             }
         }
-        return Triple(e, archive, read)
+        if (spam) archive = false
+        return RuleResult(e, archive, read, spam)
     }
 
     override suspend fun applyRulesToExisting(): Int {
@@ -375,12 +390,14 @@ class MailRepositoryImpl @Inject constructor(
         val all = messages.recentIncoming()
         val accountMap = accounts.getAll().associateBy { it.id }
         for (m in all) {
-            val (e, archive, read) = applyRules(m, ruleList)
+            val rr = applyRules(m, ruleList)
+            val e = rr.entity; val archive = rr.archive; val read = rr.read
             if (e != m) {
                 // Light rows have no bodies, so write only the rule-controlled fields.
                 messages.applyRuleResult(e.msgKey, e.labels, e.folder, e.muted, e.isRead, e.notified, e.needsReply, e.pinned)
                 changed++
                 val acct = accountMap[m.accountId] ?: continue
+                if (rr.spam) { remote(acct, m, A_SPAM); continue }
                 if (read && !m.isRead) remote(acct, m, A_READ)
                 if (archive) remote(acct, m, A_ARCHIVE)
             }
@@ -455,10 +472,27 @@ class MailRepositoryImpl @Inject constructor(
     override suspend fun trash(key: String) =
         moveConversation(key, Folder.TRASH, A_TRASH) { it.folder != Folder.TRASH.name }
 
+    override suspend fun reportSpam(key: String) =
+        moveConversation(key, Folder.SPAM, A_SPAM) { !it.isOutgoing && it.folder != Folder.SPAM.name && it.folder != Folder.TRASH.name }
+
+    override suspend fun blockSender(key: String): String? {
+        val m = messages.getByKey(key) ?: return null
+        val email = m.fromEmail.trim()
+        if (email.isBlank() || m.isOutgoing) return null
+        val existing = rules.enabled().map { it.toDomain() }
+            .any { it.match == RuleMatch.SENDER && it.action == RuleAction.BLOCK && it.pattern.equals(email, true) }
+        if (!existing) rules.upsert(SenderRule(match = RuleMatch.SENDER, pattern = email, action = RuleAction.BLOCK).toEntity())
+        reportSpam(key)
+        // Everything else already in your inbox from them goes too.
+        messages.inboxFromSender(email).forEach { runCatching { reportSpam(it.msgKey) } }
+        return email
+    }
+
     override suspend fun move(key: String, target: MoveTarget) = when (target) {
         is MoveTarget.ToCategory -> messages.setCategory(key, target.category.name)
         MoveTarget.ToArchive -> archive(key)
         MoveTarget.ToTrash -> trash(key)
+        MoveTarget.ToSpam -> reportSpam(key)
     }
 
     override suspend fun snooze(key: String, until: Long) {

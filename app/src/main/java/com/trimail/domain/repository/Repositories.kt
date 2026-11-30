@@ -41,6 +41,10 @@ interface MailRepository {
     suspend fun refreshPackageStatuses(): Int
     suspend fun archive(key: String)
     suspend fun trash(key: String)
+    /** Reports the conversation as spam (Gmail Report spam / Yahoo Bulk folder). */
+    suspend fun reportSpam(key: String)
+    /** Blocks the sender (future mail goes to spam) and reports this conversation. Returns the blocked address. */
+    suspend fun blockSender(key: String): String?
     suspend fun move(key: String, target: MoveTarget)
     suspend fun snooze(key: String, until: Long)
     suspend fun unsnooze(key: String)

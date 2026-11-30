@@ -40,6 +40,8 @@ import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Report
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.filled.Snooze
@@ -175,6 +177,18 @@ class ThreadViewModel @Inject constructor(
     }
 
     fun archive() = act("Archived", true) { repo.archive(it) }
+    fun reportSpam() = act("Reported as spam", true) { repo.reportSpam(it) }
+    fun blockSender() {
+        val k = key.value ?: return
+        viewModelScope.launch {
+            runCatching { repo.blockSender(k) }
+                .onSuccess { email ->
+                    _events.tryEmit(ThreadEvent.Message(email?.let { "Blocked $it — future mail goes to spam (undo in Rules)" } ?: "Can't block this sender"))
+                    if (email != null) _events.tryEmit(ThreadEvent.Close)
+                }
+                .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Failed")) }
+        }
+    }
     fun trash() = act("Moved to Trash", true) { repo.trash(it) }
     fun markUnread() = act("Marked unread", true) { repo.setRead(it, false) }
     fun togglePin() = act(null, false) { repo.setPinned(it, message.value?.pinned != true) }
@@ -272,6 +286,8 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                 onUnread = vm::markUnread,
                 onPin = vm::togglePin,
                 onMove = { showMove = true },
+                onSpam = vm::reportSpam,
+                onBlock = vm::blockSender,
             )
         },
         bottomBar = {
@@ -432,6 +448,8 @@ private fun ThreadActionBar(
     onUnread: () -> Unit,
     onPin: () -> Unit,
     onMove: () -> Unit,
+    onSpam: () -> Unit,
+    onBlock: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -462,6 +480,16 @@ private fun ThreadActionBar(
                     text = { Text("Move / recategorize") },
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
                     onClick = { menu = false; onMove() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Report spam") },
+                    leadingIcon = { Icon(Icons.Default.Report, null) },
+                    onClick = { menu = false; onSpam() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Block sender") },
+                    leadingIcon = { Icon(Icons.Default.Block, null) },
+                    onClick = { menu = false; onBlock() },
                 )
             }
         }

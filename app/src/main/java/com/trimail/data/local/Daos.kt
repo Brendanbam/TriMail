@@ -105,6 +105,7 @@ abstract class MessageDao {
         SELECT $LIGHT_COLUMNS_Q FROM messages
         JOIN messages_fts ON messages.id = messages_fts.rowid
         WHERE messages_fts MATCH :query
+          AND messages.folder != 'SPAM'
           AND (:accountId IS NULL OR messages.accountId = :accountId)
         ORDER BY messages.dateMillis DESC LIMIT 300
         """

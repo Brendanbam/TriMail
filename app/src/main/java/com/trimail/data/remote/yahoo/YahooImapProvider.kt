@@ -404,6 +404,23 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         }
 
     override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, ARCHIVE)
+
+    @Volatile private var junkName: String? = null
+
+    /** Yahoo's spam folder is "Bulk"; prefer whatever the server marks as \\Junk. */
+    private fun findJunk(store: Store): String =
+        runCatching {
+            store.defaultFolder.list("*").firstOrNull { f ->
+                (f as? IMAPFolder)?.attributes?.any { it.equals("\\Junk", ignoreCase = true) } == true
+            }?.fullName
+        }.getOrNull()
+            ?: listOf("Bulk", "Bulk Mail", "Spam", "Junk").firstOrNull { runCatching { store.getFolder(it).exists() }.getOrDefault(false) }
+            ?: "Bulk"
+
+    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
+        val name = junkName ?: withContext(Dispatchers.IO) { withStore(account) { findJunk(it) } }.also { junkName = it }
+        return moveTo(account, msg, name)
+    }
     override suspend fun trash(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, TRASH)
 
     override suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail = withContext(Dispatchers.IO) {

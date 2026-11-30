@@ -22,7 +22,7 @@ enum class Category(val title: String, val short: String) {
     NEWSLETTERS("Newsletters & Promos", "Promos"),
 }
 
-enum class Folder { INBOX, SENT, ARCHIVE, TRASH }
+enum class Folder { INBOX, SENT, ARCHIVE, TRASH, SPAM }
 
 enum class Mailbox(val title: String) {
     INBOX("Unified Inbox"),
@@ -144,6 +144,7 @@ enum class RuleAction(val title: String) {
     ARCHIVE("Auto-archive"),
     MUTE("Mute (no notifications, mark read)"),
     PIN("Pin to top"),
+    BLOCK("Block (send to spam)"),
 }
 
 data class SenderRule(
@@ -240,6 +241,7 @@ sealed interface MoveTarget {
     data class ToCategory(val category: Category) : MoveTarget
     data object ToArchive : MoveTarget
     data object ToTrash : MoveTarget
+    data object ToSpam : MoveTarget
 }
 
 data class SyncSummary(val newMessages: List<EmailMessage>, val errors: List<String>)

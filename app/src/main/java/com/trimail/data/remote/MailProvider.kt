@@ -81,6 +81,8 @@ interface MailProvider {
     /** Returns the message's new remote id if the server assigned one (IMAP MOVE). */
     suspend fun archive(account: AccountEntity, msg: MessageEntity): String?
     suspend fun trash(account: AccountEntity, msg: MessageEntity): String?
+    /** Reports spam on the server (Gmail SPAM label / Yahoo Bulk folder). Returns a new remote id if one was assigned. */
+    suspend fun spam(account: AccountEntity, msg: MessageEntity): String?
     /** Sends and returns the sent message so it can be stored locally (for threading + Waiting On). */
     suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail
     suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray

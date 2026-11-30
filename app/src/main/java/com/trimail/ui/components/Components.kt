@@ -5,6 +5,7 @@ import android.content.Intent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import androidx.compose.material.icons.filled.Report
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.platform.LocalDensity
 import android.widget.FrameLayout
@@ -367,6 +368,11 @@ fun MoveDialog(onDismiss: () -> Unit, onPick: (MoveTarget) -> Unit) {
                     headlineContent = { Text("Trash") },
                     leadingContent = { Icon(Icons.Default.Delete, null) },
                     modifier = Modifier.clickable { onPick(MoveTarget.ToTrash) },
+                )
+                ListItem(
+                    headlineContent = { Text("Spam") },
+                    leadingContent = { Icon(Icons.Default.Report, null) },
+                    modifier = Modifier.clickable { onPick(MoveTarget.ToSpam) },
                 )
             }
         },
