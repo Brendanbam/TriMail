@@ -336,6 +336,8 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
         val lastKey = thread.lastOrNull()?.key
         val tracking = thread.flatMap { it.tracking }.distinctBy { it.number }
         val bill = thread.lastOrNull { it.billAmount != null || it.billDueDate != null }
+        val inviteMsg = thread.lastOrNull { !it.isOutgoing && it.calendar != null }
+        val invite = remember(inviteMsg?.key, inviteMsg?.calendar) { CalendarInvite.parse(inviteMsg?.calendar) }
         val otp = remember(thread) {
             thread.lastOrNull { !it.isOutgoing }?.let { com.trimail.domain.util.OtpExtractor.find(it.subject, it.bodyText.ifBlank { it.snippet }) }
         }
@@ -365,8 +367,6 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
             }
 
             // ---- smart extraction cards above the conversation
-            val inviteMsg = thread.lastOrNull { !it.isOutgoing && it.calendar != null }
-            val invite = remember(inviteMsg?.key, inviteMsg?.calendar) { CalendarInvite.parse(inviteMsg?.calendar) }
             if (inviteMsg != null && invite != null) {
                 item(key = "invite") { InviteCard(invite, onRsvp = { vm.rsvp(inviteMsg.key, it) }, onAdd = { addToCalendar(ctx, invite) }) }
             }

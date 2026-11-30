@@ -57,7 +57,7 @@ data class CalendarInvite(
             )
         }
 
-        private fun unescape(s: String) = s.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\;", ";").replace("\\\\", "\\")
+        private fun unescape(s: String) = s.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
 
         /** "DTSTART;TZID=America/Denver:20261204T090000", "DTSTART:20261204T160000Z", "DTSTART;VALUE=DATE:20261204". */
         private fun time(line: String): Pair<Long, Boolean>? = runCatching {
@@ -103,7 +103,7 @@ data class CalendarInvite(
             line("DTSTAMP:${STAMP.format(Instant.ofEpochMilli(now))}")
             line(invite.dtStartLine)
             invite.dtEndLine?.let { line(it) }
-            line("SUMMARY:${invite.summary.replace(",", "\\,").replace(";", "\;").replace("\n", "\\n")}")
+            line("SUMMARY:${invite.summary.replace(",", "\\,").replace(";", "\\;").replace("\n", "\\n")}")
             invite.organizerEmail?.let { line("ORGANIZER:mailto:$it") }
             line("ATTENDEE;PARTSTAT=${answer.partstat};CN=\"${myName.replace("\"", "")}\":mailto:$me")
             line("END:VEVENT")
