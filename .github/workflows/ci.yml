@@ -23,11 +23,15 @@ jobs:
       - name: Print Room schema for migrated tables
         if: always()
         run: |
-          f=app/schemas/com.trimail.data.local.TriMailDatabase/2.json
+          f=$(ls app/schemas/com.trimail.data.local.TriMailDatabase/*.json | sort -V | tail -1)
+          echo "schema file: $f"
           python3 - "$f" <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))["database"]
           for e in d["entities"]:
+              for f in e["fields"]:
+                  if f["columnName"] == "calendar":
+                      print("FIELD", e["tableName"], f)
               if e["tableName"] in ("accounts", "pending_actions"):
                   print("SCHEMA", e["tableName"], e["createSql"])
                   for i in e.get("indices", []):
