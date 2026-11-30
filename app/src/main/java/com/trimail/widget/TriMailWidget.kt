@@ -14,6 +14,8 @@ import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.action.ActionParameters
 import androidx.glance.Image
+import androidx.glance.appwidget.CircularProgressIndicator
+import androidx.glance.appwidget.LinearProgressIndicator
 import androidx.glance.ImageProvider
 import androidx.glance.LocalContext
 import androidx.glance.action.clickable
@@ -98,6 +100,7 @@ data class MessageRow(
 // Deck palette, light / dark, following the phone's theme.
 private val Card = ColorProvider(day = Color(0xFFEDE8DD), night = Color(0xFF1A2030))
 private val OnSurface = ColorProvider(day = Color(0xFF1E1B16), night = Color(0xFFE7EAF2))
+private val Accent = ColorProvider(day = Color(0xFF8B5CF6), night = Color(0xFFA78BFA))
 private val Muted = ColorProvider(day = Color(0xFF6B6558), night = Color(0xFF8B93A7))
 
 /** Home screen widget: just your newest emails from all inboxes, colour-coded by account. */
@@ -160,6 +163,15 @@ class TriMailWidget : GlanceAppWidget() {
                     item(itemId = Long.MIN_VALUE) { Spacer(GlanceModifier.height(48.dp)) }
                 }
             }
+            // Thin moving bar along the top while a sync runs.
+            if (syncing) {
+                Box(GlanceModifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    LinearProgressIndicator(
+                        GlanceModifier.fillMaxWidth().height(3.dp).cornerRadius(2.dp),
+                        color = Accent, backgroundColor = FixedColor(Color.Transparent),
+                    )
+                }
+            }
             // Floating corner buttons: open TriMail, and sync now.
             Row(GlanceModifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -175,11 +187,11 @@ class TriMailWidget : GlanceAppWidget() {
                         .clickable(actionRunCallback<RefreshAction>()),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Image(
-                        ImageProvider(if (syncing) R.drawable.ic_widget_syncing else R.drawable.ic_widget_refresh),
-                        if (syncing) "Syncing" else "Sync now",
-                        GlanceModifier.size(20.dp),
-                    )
+                    if (syncing) {
+                        CircularProgressIndicator(GlanceModifier.size(22.dp), color = Accent)
+                    } else {
+                        Image(ImageProvider(R.drawable.ic_widget_refresh), "Sync now", GlanceModifier.size(20.dp))
+                    }
                 }
             }
         }
@@ -297,6 +309,12 @@ class TriMailWidgetReceiver : GlanceAppWidgetReceiver() {
 class WidgetUpdater @Inject constructor(@ApplicationContext private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     /** Redraws widgets; pass syncFinished = true at the end of a sync to clear the refresh button's hourglass. */
+    /** Any sync (app, background, Yahoo push or the widget) shows the spinner while it runs. */
+    fun syncStarted() {
+        WidgetSyncState.start(context)
+        scope.launch { runCatching { TriMailWidget().updateAll(context) } }
+    }
+
     fun refresh(syncFinished: Boolean = false) {
         if (syncFinished) WidgetSyncState.finish(context)
         scope.launch { runCatching { TriMailWidget().updateAll(context) } }

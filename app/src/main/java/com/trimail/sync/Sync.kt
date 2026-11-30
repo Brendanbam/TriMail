@@ -97,6 +97,16 @@ class SyncCoordinator @Inject constructor(
     private val mutex = Mutex()
 
     suspend fun run(): List<String> = mutex.withLock {
+        widget.syncStarted()
+        try {
+            runLocked()
+        } finally {
+            // Clears the spinner even if the sync failed.
+            widget.refresh(syncFinished = true)
+        }
+    }
+
+    private suspend fun runLocked(): List<String> {
         // Push queued changes first so the sync below doesn't overwrite them with stale server state.
         runCatching { repo.replayPending() }
         val summary = repo.syncAll()
@@ -111,8 +121,7 @@ class SyncCoordinator @Inject constructor(
         }
         accountList.filter { it.needsReauth }.forEach { notifier.notifyReauth(it) }
         runCatching { maybeAutoClean() }
-        widget.refresh(syncFinished = true)
-        summary.errors
+        return summary.errors
     }
 
     /** Runs Auto-Clean at most once every ~20 hours, right after a successful sync. */
