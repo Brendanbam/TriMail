@@ -1,10 +1,23 @@
 package com.trimail.domain.classify
 
+import com.trimail.domain.model.ImageMode
+
+/** What remote content a single rendered message may load. */
+enum class ImagePolicy { ALLOW_ALL, BLOCK_TRACKERS, BLOCK_ALL }
+
 /**
  * Decides when an email is "unsafe" enough to block its remote content, and finds tracking pixels.
  * Pure Kotlin, on-device, no network.
  */
 object EmailSafety {
+
+    /** Suspicion takes precedence over the global setting, but the user can opt in for this message. */
+    fun imagePolicy(mode: ImageMode, suspicious: Boolean, manuallyAllowed: Boolean): ImagePolicy = when {
+        manuallyAllowed -> ImagePolicy.ALLOW_ALL
+        suspicious || mode == ImageMode.BLOCK -> ImagePolicy.BLOCK_ALL
+        mode == ImageMode.ALWAYS -> ImagePolicy.ALLOW_ALL
+        else -> ImagePolicy.BLOCK_TRACKERS
+    }
 
     // ---------------------------------------------------------------- tracking pixels
 

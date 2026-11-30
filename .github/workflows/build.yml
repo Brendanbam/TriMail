@@ -28,17 +28,21 @@ jobs:
       - name: Decode signing keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
             echo "Signing with release keystore"
           else
-            echo "::warning::KEYSTORE_BASE64 secret not set — APK will be signed with a throwaway debug key. Obtainium updates and Google sign-in need a stable key; see README."
+            echo "::error::Release signing secrets are incomplete. Refusing to publish an incompatible APK."
+            exit 1
           fi
 
-      - name: Test Waiting On database queries
-        run: python3 tests/test_waiting_on.py
+      - name: Run database and integration wiring regressions
+        run: python3 -m unittest discover -s tests -v
 
       - name: Build release APK
         env:
@@ -47,7 +51,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace testReleaseUnitTest assembleRelease
+          ./gradlew --no-daemon --stacktrace testReleaseUnitTest lintRelease assembleRelease
 
       - name: Collect APK
         run: |

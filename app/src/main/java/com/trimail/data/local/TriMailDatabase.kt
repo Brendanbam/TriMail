@@ -8,9 +8,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         AccountEntity::class, MessageEntity::class, MessageFts::class, AttachmentEntity::class, RuleEntity::class,
-        PendingActionEntity::class,
+        PendingActionEntity::class, CleanHistoryEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class TriMailDatabase : RoomDatabase() {
@@ -19,6 +19,7 @@ abstract class TriMailDatabase : RoomDatabase() {
     abstract fun accountDao(): AccountDao
     abstract fun ruleDao(): RuleDao
     abstract fun pendingActionDao(): PendingActionDao
+    abstract fun cleanHistoryDao(): CleanHistoryDao
 
     companion object {
         /** v1 -> v2: retry queue for failed server actions + gradual download of older mail. */
@@ -44,6 +45,16 @@ abstract class TriMailDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        /** v3 -> v4: preserve exact offline action identity and Reply-To headers. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN replyTo TEXT")
+                db.execSQL("ALTER TABLE pending_actions ADD COLUMN expectedRemoteId TEXT")
+                db.execSQL("ALTER TABLE pending_actions ADD COLUMN cleanup TEXT")
+                db.execSQL("CREATE TABLE IF NOT EXISTS clean_history (msgKey TEXT NOT NULL PRIMARY KEY, accountId TEXT NOT NULL, action TEXT NOT NULL, cleanedAt INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_clean_history_accountId ON clean_history (accountId)")
+            }
+        }
+        val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
     }
 }

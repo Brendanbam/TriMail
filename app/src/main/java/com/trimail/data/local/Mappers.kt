@@ -43,6 +43,8 @@ fun MessageEntity.toDomain() = EmailMessage(
     billDueDate = billDueDate,
     billAmount = billAmount,
     calendar = calendar,
+    replyTo = replyTo,
+    followUpDismissed = followUpDismissed,
 )
 
 fun AccountEntity.toDomain() = MailAccount(

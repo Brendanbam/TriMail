@@ -15,10 +15,15 @@ import com.trimail.domain.repository.MailRepository
 import com.trimail.domain.repository.SettingsRepository
 import com.trimail.sync.SyncCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
@@ -53,7 +58,10 @@ class MailboxViewModel @Inject constructor(
     /** Buckets/streams group client-side, so the database query covers every category. */
     val category = MutableStateFlow<Category?>(null)
     val query = MutableStateFlow("")
-    val refreshing = MutableStateFlow(false)
+    private val foregroundRefresh = MutableStateFlow(false)
+    val refreshing = combine(foregroundRefresh, coordinator.syncing) { local, background -> local || background }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val retrying = MutableStateFlow(false)
     val prompt = MutableStateFlow<PendingPrompt?>(null)
     val selectedKey = MutableStateFlow<String?>(null)
     /** Multi-select: long-press a card to start, tap others to add/remove. */
@@ -63,7 +71,30 @@ class MailboxViewModel @Inject constructor(
     fun selectAll(keys: List<String>) { selection.value = keys.toSet() }
     fun clearSelection() { selection.value = emptySet() }
 
-    enum class Bulk(val done: String) { READ("Marked read"), UNREAD("Marked unread"), ARCHIVE("Archived"), TRASH("Moved to Trash"), SPAM("Reported as spam"), NOT_SPAM("Moved to inbox") }
+    fun selectMailbox(mailbox: Mailbox) {
+        query.value = ""
+        clearSelection()
+        box.value = mailbox
+    }
+
+    fun setQuery(value: String) {
+        if (query.value != value) clearSelection()
+        query.value = value
+    }
+
+    fun filterAccount(value: String?) {
+        if (accountFilter.value != value) clearSelection()
+        accountFilter.value = value
+    }
+
+    fun selectDeck(value: DeckMode) {
+        if (box.value == Mailbox.NEEDS_REPLY || box.value == Mailbox.WAITING_ON || query.value.isNotBlank()) {
+            selectMailbox(Mailbox.INBOX)
+        }
+        mode.value = value
+    }
+
+    enum class Bulk(val done: String) { READ("Marked read"), UNREAD("Marked unread"), ARCHIVE("Archived"), TRASH("Moved to Trash"), SPAM("Reported as spam"), NOT_SPAM("Moved to inbox"), RESTORE("Restored to inbox") }
 
     fun bulk(action: Bulk) {
         val keys = selection.value.toList()
@@ -79,13 +110,34 @@ class MailboxViewModel @Inject constructor(
                     Bulk.TRASH -> repo.trash(k)
                     Bulk.SPAM -> repo.reportSpam(k)
                     Bulk.NOT_SPAM -> repo.notSpam(k)
+                    Bulk.RESTORE -> repo.restore(k)
                 }
             }.onSuccess { ok++ }
-            _events.tryEmit("${action.done}: $ok conversation${if (ok == 1) "" else "s"}")
+            val suffix = if (ok < keys.size) " · ${keys.size - ok} failed" else ""
+            _events.tryEmit("${action.done}: $ok conversation${if (ok == 1) "" else "s"}$suffix")
         }
     }
 
     fun notSpam(key: String) = launch("Moved to inbox — not spam") { repo.notSpam(key) }
+    fun restore(key: String) = launch("Restored to inbox") { repo.restore(key) }
+    fun restoreFollowUp(key: String) = launch("Follow-up resumed") { repo.restoreFollowUp(key) }
+
+    fun retryFailed() {
+        if (retrying.value || refreshing.value) return
+        retrying.value = true
+        viewModelScope.launch {
+            try {
+                repo.retryFailedActions()
+                _events.tryEmit("Retry scheduled; changes stay pending until synced")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(e.message ?: "Could not retry paused changes")
+            } finally {
+                retrying.value = false
+            }
+        }
+    }
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events = _events.asSharedFlow()
@@ -95,11 +147,32 @@ class MailboxViewModel @Inject constructor(
     val unread = repo.observeUnreadCounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
     val counts = repo.observeMailboxCounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val messages = combine(box, accountFilter, category, query.debounce(200)) { b, a, c, q -> Query(b, a, c, q) }
+    val pendingActions = repo.observePendingActions().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val failedActions = repo.observeFailedActions().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    /** Preserve the query that produced each result so debounce cannot show stale rows with new actions. */
+    data class Result(
+        val mailbox: Mailbox,
+        val account: String?,
+        val text: String,
+        val messages: List<EmailMessage> = emptyList(),
+        val loading: Boolean = true,
+        val error: Boolean = false,
+    )
+
+    private val reload = MutableStateFlow(0)
+    fun retryLoad() { reload.value++ }
+
+    val results = combine(box, accountFilter, category, query.debounce(200)) { b, a, c, q -> Query(b, a, c, q) }
+        .combine(reload) { q, _ -> q }
         .flatMapLatest { q ->
-            if (q.text.isNotBlank()) repo.search(q.text, q.account) else repo.observeMailbox(q.box, q.account, q.category)
+            val initial = Result(q.box, q.account, q.text)
+            val source = if (q.text.isNotBlank()) repo.search(q.text, q.account) else repo.observeMailbox(q.box, q.account, q.category)
+            source.map { initial.copy(messages = it, loading = false) }
+                .onStart { emit(initial) }
+                .catch { emit(initial.copy(loading = false, error = true)) }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Result(box.value, null, ""))
 
     private data class Query(val box: Mailbox, val account: String?, val category: Category?, val text: String)
 
@@ -116,11 +189,26 @@ class MailboxViewModel @Inject constructor(
     }
 
     fun refresh(silent: Boolean = false) {
+        if (foregroundRefresh.value || coordinator.syncing.value) return
+        foregroundRefresh.value = true
         viewModelScope.launch {
-            if (!silent) refreshing.value = true
-            val errors = runCatching { coordinator.run() }.getOrElse { listOf(it.message ?: "Sync failed") }
-            refreshing.value = false
-            if (!silent) errors.firstOrNull()?.let { _events.tryEmit(it) }
+            try {
+                val errors = coordinator.run()
+                if (!silent) {
+                    val remaining = repo.observePendingActions().first()
+                    val status = errors.firstOrNull() ?: remaining.takeIf { it > 0 }?.let {
+                        "$it change${if (it == 1) "" else "s"} still pending sync"
+                    }
+                    status?.let { _events.tryEmit(it) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!silent) _events.tryEmit(e.message ?: "Sync failed")
+            } finally {
+                foregroundRefresh.value = false
+                if (results.value.error) retryLoad()
+            }
         }
     }
 

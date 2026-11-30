@@ -1,6 +1,7 @@
 package com.trimail.sync
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -28,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -73,6 +75,14 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
+    /** The system can display this version without exposing account, sender, subject, or actions. */
+    private fun publicVersion(channel: String, text: String) = NotificationCompat.Builder(context, channel)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setContentTitle("TriMail")
+        .setContentText(text)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .build()
+
     fun notifyNew(messages: List<EmailMessage>, accounts: List<MailAccount>, snoozed: Boolean = false) {
         if (!canPost() || messages.isEmpty()) return
         val byAccount = accounts.associateBy { it.id }
@@ -81,9 +91,10 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
             val group = "trimail_group_$accountId"
             val color = account?.let { AccountColors.argb(it.colorIndex) } ?: 0xFF3558C8.toInt()
             val label = account?.label ?: "Mail"
+            val codes = list.associate { m -> m.key to com.trimail.domain.util.OtpExtractor.find(m.subject, m.bodyText.ifBlank { m.snippet }) }
             list.take(8).forEach { m ->
                 val id = m.key.hashCode()
-                val code = com.trimail.domain.util.OtpExtractor.find(m.subject, m.bodyText.ifBlank { m.snippet })
+                val code = codes[m.key]
                 val why = com.trimail.domain.classify.NotifyFilter.reason(m)
                 val b = NotificationCompat.Builder(context, if (code != null) CHANNEL_CODES else CHANNEL_MAIL)
                     .setSmallIcon(R.drawable.ic_notification)
@@ -98,16 +109,18 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                     .setWhen(m.dateMillis)
                     .setGroup(group)
                     .setAutoCancel(true)
+                    .setVisibility(if (code != null) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
                     .setCategory(NotificationCompat.CATEGORY_EMAIL)
                     .setContentIntent(openIntent(m.key, id))
                 if (code != null) {
                     // Code emails: copy button first (Android shows at most three), no reply.
-                    b.addAction(0, "Copy $code", copyIntent(code, m.key, id, group))
-                        .addAction(0, "Mark read", actionIntent(ACTION_READ, m.key, id, group))
-                        .addAction(0, "Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group))
+                    b.addAction(authenticatedAction("Copy code", copyIntent(code, m.key, id, group)))
+                        .addAction(authenticatedAction("Mark read", actionIntent(ACTION_READ, m.key, id, group)))
+                        .addAction(authenticatedAction("Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group)))
                 } else {
-                    b.addAction(0, "Mark read", actionIntent(ACTION_READ, m.key, id, group))
-                        .addAction(0, "Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group))
+                    b.setPublicVersion(publicVersion(CHANNEL_MAIL, "New email"))
+                        .addAction(authenticatedAction("Mark read", actionIntent(ACTION_READ, m.key, id, group)))
+                        .addAction(authenticatedAction("Archive", actionIntent(ACTION_ARCHIVE, m.key, id, group)))
                         .addAction(replyAction(m.key, id, group))
                 }
                 val n = b.build()
@@ -118,9 +131,14 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                 .setColor(color)
                 .setContentTitle("$label · ${list.size} new")
                 .setStyle(NotificationCompat.InboxStyle().also { s ->
-                    list.take(6).forEach { s.addLine("${it.displayFrom}: ${it.subject}") }
+                    // Never leak a code in the summary of an otherwise secret notification.
+                    list.take(6).forEach {
+                        s.addLine(if (codes[it.key] != null) "New verification code" else "${it.displayFrom}: ${it.subject}")
+                    }
                     s.setSummaryText(account?.email ?: label)
                 })
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion(CHANNEL_MAIL, "New email"))
                 .setGroup(group)
                 .setGroupSummary(true)
                 .setAutoCancel(true)
@@ -136,6 +154,8 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Reconnect ${account.label}")
             .setContentText("${account.email} needs you to sign in again")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion(CHANNEL_SYSTEM, "An account needs attention"))
             .setAutoCancel(true)
             .setContentIntent(
                 PendingIntent.getActivity(
@@ -156,6 +176,8 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Auto-Clean tidied $count message${if (count == 1) "" else "s"}")
             .setContentText(detail)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion(CHANNEL_CLEAN, "Auto-Clean finished"))
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setAutoCancel(true)
             .setContentIntent(
@@ -197,6 +219,9 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         return PendingIntent.getBroadcast(context, (action + key).hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
+    private fun authenticatedAction(label: String, intent: PendingIntent): NotificationCompat.Action =
+        NotificationCompat.Action.Builder(0, label, intent).setAuthenticationRequired(true).build()
+
     private fun copyIntent(code: String, key: String, id: Int, group: String): PendingIntent {
         val i = Intent(context, NotificationActionReceiver::class.java).apply {
             action = ACTION_COPY_CODE
@@ -222,6 +247,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         return NotificationCompat.Action.Builder(0, "Reply", pi)
             .addRemoteInput(input)
             .setAllowGeneratedReplies(true)
+            .setAuthenticationRequired(true)
             .build()
     }
 }
@@ -239,6 +265,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onReceive(context: Context, intent: Intent) {
+        // Action authentication is supported by Android 12+. Enforce it here too on
+        // all supported versions, including legacy pending intents created before an update.
+        val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return
+        if (keyguard.isDeviceLocked || keyguard.isKeyguardLocked) return
         val ep = EntryPointAccessors.fromApplication(context.applicationContext, ReceiverEntryPoint::class.java)
         val repo = ep.repo()
         val notifier = ep.notifier()
@@ -247,11 +277,14 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val group = intent.getStringExtra(NotificationHelper.EXTRA_GROUP)
         val pending = goAsync()
         scope.launch {
+            var handled = true
             try {
                 when (intent.action) {
                     NotificationHelper.ACTION_COPY_CODE -> {
-                        intent.getStringExtra(NotificationHelper.EXTRA_CODE)?.let { CodeClipboard.copy(context, it) }
-                        repo.setRead(key, true)
+                        handled = withContext(Dispatchers.Main.immediate) {
+                            intent.getStringExtra(NotificationHelper.EXTRA_CODE)?.let { CodeClipboard.copy(context, it) } == true
+                        }
+                        if (handled) repo.setRead(key, true)
                     }
                     NotificationHelper.ACTION_READ -> repo.setRead(key, true)
                     NotificationHelper.ACTION_ARCHIVE -> repo.archive(key)
@@ -263,8 +296,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
             } catch (_: Exception) {
             } finally {
-                notifier.cancel(id, group)
-                ep.widget().refresh()
+                if (handled) {
+                    notifier.cancel(id, group)
+                    ep.widget().refresh()
+                }
                 pending.finish()
             }
         }
@@ -273,8 +308,11 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
 /** Copies a sign-in code, flagged sensitive so Android hides it in the clipboard preview. */
 object CodeClipboard {
-    fun copy(context: Context, code: String) {
-        val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+    /** Call on the main thread. A failed/locked copy returns false without exposing the code. */
+    fun copy(context: Context, code: String): Boolean {
+        val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return false
+        if (keyguard.isDeviceLocked || keyguard.isKeyguardLocked) return false
+        val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return false
         val clip = android.content.ClipData.newPlainText("Verification code", code)
         clip.description.extras = android.os.PersistableBundle().apply {
             putBoolean(
@@ -282,10 +320,11 @@ object CodeClipboard {
                 true,
             )
         }
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            runCatching { cm.setPrimaryClip(clip) }
-            // Android 13+ shows its own "Copied" bubble.
-            if (Build.VERSION.SDK_INT < 33) android.widget.Toast.makeText(context, "Code $code copied", android.widget.Toast.LENGTH_SHORT).show()
+        val copied = runCatching { cm.setPrimaryClip(clip) }.isSuccess
+        // Android 13+ shows its own sensitive clipboard preview; never echo the OTP in a toast.
+        if (copied && Build.VERSION.SDK_INT < 33) {
+            android.widget.Toast.makeText(context, "Verification code copied", android.widget.Toast.LENGTH_SHORT).show()
         }
+        return copied
     }
 }

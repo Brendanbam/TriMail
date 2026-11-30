@@ -15,15 +15,18 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
-      - name: ./gradlew assembleDebug testDebugUnitTest
+      - name: Run database and integration wiring regressions
+        run: python3 -m unittest discover -s tests -v
+      - name: ./gradlew assembleDebug testDebugUnitTest lintDebug
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug testDebugUnitTest 2>&1 | tee build.log
+          ./gradlew --no-daemon assembleDebug testDebugUnitTest lintDebug 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
       - name: Print Room schema for migrated tables
         if: always()
         run: |
           f=$(ls app/schemas/com.trimail.data.local.TriMailDatabase/*.json | sort -V | tail -1)
+          [ -n "$f" ] || exit 0
           echo "schema file: $f"
           python3 - "$f" <<'PY'
           import json, sys

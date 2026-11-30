@@ -19,6 +19,10 @@ import com.trimail.domain.repository.SettingsRepository
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.TimeUnit
@@ -95,21 +99,25 @@ class SyncCoordinator @Inject constructor(
     private val widget: com.trimail.widget.WidgetUpdater,
 ) {
     private val mutex = Mutex()
+    private val _syncing = MutableStateFlow(false)
+    val syncing = _syncing.asStateFlow()
 
     suspend fun run(): List<String> = mutex.withLock {
-        widget.syncStarted()
+        _syncing.value = true
         try {
+            widget.syncStarted()
             runLocked()
         } finally {
             // Clears the spinner even if the sync failed.
+            _syncing.value = false
             widget.refresh(syncFinished = true)
         }
     }
 
-    private suspend fun runLocked(): List<String> {
-        // Push queued changes first so the sync below doesn't overwrite them with stale server state.
-        runCatching { repo.replayPending() }
+    private suspend fun runLocked(autoClean: Boolean = true): List<String> {
+        // Reconcile server flags first (especially protection from cleanup); repository overlays unresolved user intents.
         val summary = repo.syncAll()
+        repo.replayPending()
         val accountList = accounts.getAccounts()
         val s = settings.current()
         when (s.notifyMode) {
@@ -120,7 +128,7 @@ class SyncCoordinator @Inject constructor(
             com.trimail.domain.model.NotifyMode.OFF -> Unit
         }
         accountList.filter { it.needsReauth }.forEach { notifier.notifyReauth(it) }
-        runCatching { maybeAutoClean() }
+        if (autoClean) try { maybeAutoClean() } catch (e: CancellationException) { throw e } catch (_: Exception) {}
         return summary.errors
     }
 
@@ -149,6 +157,7 @@ class SyncCoordinator @Inject constructor(
 
     /** Manual "Clean now" from the Auto-Clean screen. */
     suspend fun cleanNow(): Int = mutex.withLock {
+        runLocked(autoClean = false)
         val s = settings.current()
         val n = repo.executeAutoClean(repo.planAutoClean(s.autoClean))
         settings.setLastAutoClean(System.currentTimeMillis())
@@ -164,9 +173,11 @@ class SyncWorker @AssistedInject constructor(
     private val widget: com.trimail.widget.WidgetUpdater,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result = try {
-        coordinator.run()
-        runCatching { coordinator.backfill() }
-        Result.success()
+        val errors = coordinator.run()
+        coordinator.backfill()
+        if (errors.isNotEmpty() && runAttemptCount < 3) Result.retry()
+        else if (errors.isNotEmpty()) Result.failure()
+        else Result.success()
     } catch (e: kotlinx.coroutines.CancellationException) {
         widget.refresh(syncFinished = true)
         throw e

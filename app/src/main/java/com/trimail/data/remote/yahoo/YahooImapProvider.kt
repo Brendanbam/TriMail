@@ -2,11 +2,13 @@ package com.trimail.data.remote.yahoo
 
 import com.sun.mail.imap.IMAPFolder
 import com.sun.mail.imap.IMAPMessage
+import com.sun.mail.imap.IMAPStore
 import com.trimail.data.local.AccountEntity
 import com.trimail.data.local.AttachmentEntity
 import com.trimail.data.local.MessageEntity
 import com.trimail.data.prefs.SecureStore
-import com.trimail.data.remote.Addresses
+import com.trimail.data.remote.FolderMove
+import com.trimail.data.remote.KnownIds
 import com.trimail.data.remote.Keys
 import com.trimail.data.remote.MailProvider
 import com.trimail.data.remote.MimeComposer
@@ -17,8 +19,10 @@ import com.trimail.domain.model.Draft
 import com.trimail.domain.model.Folder
 import com.trimail.domain.model.ReauthRequiredException
 import com.trimail.domain.util.HtmlText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.io.InputStream
 import java.util.Properties
 import javax.inject.Inject
@@ -62,7 +66,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         private const val BACKFILL_LIMIT = 1500
         private val EXTRA_HEADERS = arrayOf(
             "Message-ID", "In-Reply-To", "References", "List-Unsubscribe", "List-Unsubscribe-Post",
-            "Precedence", "List-Id",
+            "Precedence", "List-Id", "Reply-To",
         )
     }
 
@@ -111,60 +115,113 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
     // ------------------------------------------------------------------ sync
 
-    override suspend fun sync(account: AccountEntity, known: com.trimail.data.remote.KnownIds): SyncResult = withContext(Dispatchers.IO) {
+    private data class NewMail(
+        val messages: List<RawMail>,
+        val last: Long,
+        val validity: Long,
+        val firstUid: Long,
+        val complete: Boolean,
+    )
+
+    private data class Reconciliation(
+        val messages: MutableList<RawMail> = mutableListOf(),
+        val reads: MutableMap<String, Boolean> = HashMap(),
+        val stars: MutableMap<String, Boolean> = HashMap(),
+        val moves: MutableMap<String, FolderMove> = HashMap(),
+        var complete: Boolean = true,
+    )
+
+    private data class InboxWindow(val present: Set<String>, val minUid: Long)
+
+    override suspend fun sync(account: AccountEntity, known: KnownIds): SyncResult = withContext(Dispatchers.IO) {
         withStore(account) { store ->
-            val initial = account.yahooInboxLastUid == 0L
+            val reconcile = Reconciliation()
             val inbox = store.getFolder(INBOX) as IMAPFolder
             inbox.open(JFolder.READ_ONLY)
-            val (inMsgs, inLast, inValidity) = fetchNew(account, inbox, Folder.INBOX, account.yahooInboxLastUid, account.yahooInboxValidity, INITIAL_INBOX)
-
-            // Reconcile read state + detect archives/deletes done on other devices.
-            val count = inbox.messageCount
-            val window: Array<Message> = if (count > 0) inbox.getMessages(max(1, count - RECONCILE_WINDOW + 1), count) else emptyArray()
-            val fp = FetchProfile().apply { add(UIDFolder.FetchProfileItem.UID); add(FetchProfile.Item.FLAGS); add(FetchProfile.Item.ENVELOPE) }
-            if (window.isNotEmpty()) inbox.fetch(window, fp)
-            val readStates = HashMap<String, Boolean>()
-            val present = HashSet<String>()
-            var windowSince = Long.MAX_VALUE
-            for (m in window) {
-                val rid = "$INBOX|${inbox.getUID(m)}"
-                present += rid
-                readStates[rid] = m.isSet(Flags.Flag.SEEN)
-                val d = (m.receivedDate ?: m.sentDate)?.time
-                if (d != null && d < windowSince) windowSince = d
+            val incoming: NewMail
+            var window: InboxWindow? = null
+            val resetBackfill: Boolean
+            val low: Long
+            try {
+                incoming = fetchNew(account, inbox, Folder.INBOX, account.yahooInboxLastUid, account.yahooInboxValidity, INITIAL_INBOX)
+                resetBackfill = incoming.validity != account.yahooInboxValidity
+                low = if (resetBackfill) incoming.firstUid else account.yahooInboxLowUid
+                try {
+                    window = reconcileWindow(account, inbox, Folder.INBOX, known, reconcile, incoming, low)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    reconcile.complete = false
+                }
+            } finally {
+                inbox.close(false)
             }
 
-            // Older-mail progress restarts if Yahoo reset the inbox's UIDs (or on first sync).
-            val validityChanged = inValidity != account.yahooInboxValidity
-            val resetBackfill = initial || validityChanged
-            val low = if (resetBackfill && count > 0) inbox.getUID(inbox.getMessage(max(1, count - INITIAL_INBOX + 1))) else account.yahooInboxLowUid
-            inbox.close(false)
-
-            val sent = store.getFolder(SENT) as IMAPFolder
-            var sentMsgs = emptyList<RawMail>()
-            var sentLast = account.yahooSentLastUid
-            var sentValidity = account.yahooSentValidity
-            if (sent.exists()) {
-                sent.open(JFolder.READ_ONLY)
-                val r = fetchNew(account, sent, Folder.SENT, account.yahooSentLastUid, account.yahooSentValidity, INITIAL_SENT)
-                sentMsgs = r.first; sentLast = r.second; sentValidity = r.third
-                sent.close(false)
+            var sentMail = NewMail(emptyList(), account.yahooSentLastUid, account.yahooSentValidity, 0, true)
+            try {
+                val sent = store.getFolder(SENT) as IMAPFolder
+                if (sent.exists()) {
+                    sent.open(JFolder.READ_ONLY)
+                    try {
+                        sentMail = fetchNew(account, sent, Folder.SENT, account.yahooSentLastUid, account.yahooSentValidity, INITIAL_SENT)
+                        reconcileWindow(account, sent, Folder.SENT, known, reconcile, sentMail)
+                    } finally {
+                        sent.close(false)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                reconcile.complete = false
             }
 
+            // Yahoo allocates a new UID when mail moves. Scan the recent windows of the
+            // destination folders and resolve previously cached Message-IDs to their actual
+            // new folder/UID instead of importing unrelated archive/trash/spam history.
+            val destinations = try {
+                listOfNotNull(ARCHIVE to Folder.ARCHIVE, TRASH to Folder.TRASH, findJunk(store)?.let { it to Folder.SPAM })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                reconcile.complete = false
+                listOf(ARCHIVE to Folder.ARCHIVE, TRASH to Folder.TRASH)
+            }
+            for ((name, kind) in destinations) {
+                try {
+                    val f = store.getFolder(name) as IMAPFolder
+                    if (!f.exists()) continue
+                    f.open(JFolder.READ_ONLY)
+                    try {
+                        reconcileWindow(account, f, kind, known, reconcile)
+                    } finally {
+                        f.close(false)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    reconcile.complete = false
+                }
+            }
+
+            val complete = incoming.complete && sentMail.complete && reconcile.complete
             SyncResult(
-                messages = inMsgs + sentMsgs,
+                messages = (incoming.messages + sentMail.messages + reconcile.messages).distinctBy { it.key },
                 updatedAccount = account.copy(
-                    yahooInboxLastUid = inLast, yahooInboxValidity = inValidity,
-                    yahooSentLastUid = sentLast, yahooSentValidity = sentValidity,
+                    yahooInboxLastUid = incoming.last, yahooInboxValidity = incoming.validity,
+                    yahooSentLastUid = sentMail.last, yahooSentValidity = sentMail.validity,
                     yahooInboxLowUid = low,
                     backfillCount = if (resetBackfill) 0 else account.backfillCount,
                     backfillDone = if (resetBackfill) false else account.backfillDone,
                 ),
                 resetBackfill = resetBackfill,
-                initial = initial,
-                readStates = readStates,
-                inboxPresent = if (window.isNotEmpty()) present else null,
-                inboxWindowSince = windowSince.takeIf { it != Long.MAX_VALUE },
+                initial = resetBackfill,
+                readStates = reconcile.reads,
+                starStates = reconcile.stars,
+                folderMoves = reconcile.moves,
+                // If a destination scan failed, don't infer an archive from absence in the inbox.
+                inboxPresent = window?.present?.takeIf { reconcile.complete },
+                yahooInboxWindowMinUid = window?.minUid?.takeIf { reconcile.complete },
+                incomplete = if (complete) null else "Yahoo sync could not finish downloading some messages; they will be retried",
             )
         }
     }
@@ -176,37 +233,119 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         lastUid: Long,
         savedValidity: Long,
         initialCount: Int,
-    ): Triple<List<RawMail>, Long, Long> {
-        val validity = folder.uidValidity
-        val resume = lastUid > 0 && validity == savedValidity
+    ): NewMail {
+        val validity = YahooUid.checkedUid(folder.uidValidity)
+        val resume = validity == savedValidity
         val msgs: Array<Message> = if (resume) {
-            folder.getMessagesByUID(lastUid + 1, UIDFolder.LASTUID)
+            // UID n:* includes the final existing UID even when n exceeds the mailbox's
+            // maximum. Filter it below; also avoid overflowing the IMAP 32-bit UID range.
+            if (lastUid == 0xffff_ffffL) emptyArray() else folder.getMessagesByUID(lastUid + 1, UIDFolder.LASTUID)
         } else {
             val c = folder.messageCount
             if (c == 0) emptyArray() else folder.getMessages(max(1, c - initialCount + 1), c)
         }
-        if (msgs.isEmpty()) return Triple(emptyList(), if (resume) lastUid else 0L, validity)
-        val fp = FetchProfile().apply {
-            add(UIDFolder.FetchProfileItem.UID)
-            add(FetchProfile.Item.ENVELOPE)
-            add(FetchProfile.Item.FLAGS)
-            add(FetchProfile.Item.CONTENT_INFO)
-            EXTRA_HEADERS.forEach { add(it) }
+        if (msgs.isNotEmpty()) folder.fetch(msgs, fullFetchProfile())
+        val byUid = messagesByUid(folder, msgs)
+        val fresh = byUid.keys.filter { !resume || it > lastUid }.sorted()
+        val first = fresh.firstOrNull() ?: 0L
+        // Even on a first-sync parse failure, remember the original starting UID.
+        // A newly arriving message must not shift the initial window past that failure.
+        val cursor = if (resume) lastUid else (first - 1).coerceAtLeast(0)
+        val progress = YahooUid.consumePrefix(cursor, fresh, true) { uid ->
+            parse(account, folder, byUid.getValue(uid), kind, validity, uid)
         }
-        folder.fetch(msgs, fp)
-        val fresh = msgs.filter { !resume || folder.getUID(it) > lastUid }
-        val parsed = fresh.mapNotNull { m -> runCatching { parse(account, folder, m, kind) }.getOrNull() }
-        val newLast = fresh.maxOfOrNull { folder.getUID(it) } ?: if (resume) lastUid else 0L
-        return Triple(parsed, max(newLast, if (resume) lastUid else 0L), validity)
+        return NewMail(progress.values, progress.cursor, validity, first, progress.complete)
+    }
+
+    private fun messagesByUid(folder: IMAPFolder, messages: Array<Message>): Map<Long, Message> =
+        messages.associateBy { YahooUid.checkedUid(folder.getUID(it)) }.also {
+            check(it.size == messages.size) { "Yahoo returned duplicate IMAP UIDs" }
+        }
+
+    private fun fullFetchProfile() = FetchProfile().apply {
+        add(UIDFolder.FetchProfileItem.UID)
+        add(FetchProfile.Item.ENVELOPE)
+        add(FetchProfile.Item.FLAGS)
+        add(FetchProfile.Item.CONTENT_INFO)
+        EXTRA_HEADERS.forEach { add(it) }
+    }
+
+    private fun remoteId(folder: IMAPFolder, validity: Long, uid: Long): String =
+        YahooUid.encode(if (folder.fullName.equals(INBOX, ignoreCase = true)) INBOX else folder.fullName, validity, uid)
+
+    private suspend fun reconcileWindow(
+        account: AccountEntity,
+        folder: IMAPFolder,
+        kind: Folder,
+        known: KnownIds,
+        out: Reconciliation,
+        fetched: NewMail? = null,
+        backfillLow: Long = 0,
+    ): InboxWindow {
+        val validity = YahooUid.checkedUid(folder.uidValidity)
+        val count = folder.messageCount
+        val window = if (count == 0) emptyArray() else folder.getMessages(max(1, count - RECONCILE_WINDOW + 1), count)
+        if (window.isEmpty()) return InboxWindow(emptySet(), 1)
+        folder.fetch(window, FetchProfile().apply {
+            add(UIDFolder.FetchProfileItem.UID)
+            add(FetchProfile.Item.FLAGS)
+            add("Message-ID")
+        })
+        val entries = messagesByUid(folder, window)
+        val ids = entries.keys.associateWith { remoteId(folder, validity, it) }
+        val have = known.of(ids.values.toList())
+        val downloaded = fetched?.messages?.mapTo(HashSet()) { it.remoteId }.orEmpty()
+        val missing = entries.filter { (uid, _) ->
+            ids.getValue(uid) !in have && ids.getValue(uid) !in downloaded &&
+                (fetched == null || uid <= fetched.last)
+        }
+        val legacyIds = missing.keys.associateWith { "${folder.fullName}|$it" }
+        val legacyHave = known.of(legacyIds.values.toList())
+        val keys = missing.mapValues { (uid, message) ->
+            header(message, "Message-ID")?.let { Keys.imapMessage(account.id, it, ids.getValue(uid)) }
+        }
+        val knownKeys = known.messageKeys(keys.values.filterNotNull())
+        val reparses = missing.filter { (uid, _) ->
+            (fetched != null && validity == savedValidity(account, folder.fullName) &&
+                legacyIds.getValue(uid) in legacyHave) || keys[uid]?.let { it in knownKeys } == true ||
+                // Recover a missed parse inside the previously downloaded inbox range.
+                (kind == Folder.INBOX && backfillLow > 0 && uid >= backfillLow)
+        }
+        if (reparses.isNotEmpty()) folder.fetch(reparses.values.toTypedArray(), fullFetchProfile())
+        for ((uid, m) in entries) {
+            val id = ids.getValue(uid)
+            if (id in have && id !in downloaded) {
+                out.reads[id] = m.isSet(Flags.Flag.SEEN)
+                out.stars[id] = m.isSet(Flags.Flag.FLAGGED)
+                val move = when (kind) {
+                    Folder.INBOX -> FolderMove.TO_INBOX
+                    Folder.ARCHIVE -> FolderMove.TO_ARCHIVE
+                    Folder.TRASH -> FolderMove.TO_TRASH
+                    Folder.SPAM -> FolderMove.TO_SPAM
+                    Folder.SENT -> FolderMove.TO_SENT
+                }
+                out.moves[id] = move
+            } else if (uid in reparses) {
+                try {
+                    out.messages += parse(account, folder, m, kind, validity, uid)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    out.complete = false
+                }
+            }
+        }
+        // A UID range, not a message-date range: internal dates are not ordered by UID.
+        return InboxWindow(ids.values.toSet(), if (count <= RECONCILE_WINDOW) 1 else entries.keys.min())
     }
 
     private fun header(m: Message, name: String): String? =
         m.getHeader(name)?.firstOrNull()?.let { runCatching { MimeUtility.unfold(it) }.getOrDefault(it) }
 
-    private fun parse(account: AccountEntity, folder: IMAPFolder, m: Message, kind: Folder): RawMail {
+    private fun parse(account: AccountEntity, folder: IMAPFolder, m: Message, kind: Folder, validity: Long, uid: Long): RawMail {
         (m as? IMAPMessage)?.peek = true // never set \Seen as a side-effect of syncing
-        val uid = folder.getUID(m)
-        val remoteId = "${folder.fullName}|$uid"
+        check(folder.getUID(m) == uid && folder.uidValidity == validity) { "Yahoo mailbox changed while downloading" }
+        val remoteId = remoteId(folder, validity, uid)
         val from = (m.from?.firstOrNull() as? javax.mail.internet.InternetAddress)
         val fromEmail = from?.address.orEmpty()
         val fromName = from?.personal.orEmpty()
@@ -216,8 +355,8 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         var calendar: String? = null
         val attachments = mutableListOf<RawAttachment>()
         fun walk(p: Part, path: String) {
-            val filename = runCatching { p.fileName?.let { MimeUtility.decodeText(it) } }.getOrNull()
-            val disposition = runCatching { p.disposition }.getOrNull()
+            val filename = p.fileName?.let { name -> runCatching { MimeUtility.decodeText(name) }.getOrDefault(name) }
+            val disposition = p.disposition
             when {
                 p.isMimeType("multipart/*") -> {
                     val mp = p.content as Multipart
@@ -268,55 +407,74 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
             isBulk = precedence == "bulk" || precedence == "list" || header(m, "List-Id") != null,
             providerHint = null,
             calendar = calendar,
+            replyTo = header(m, "Reply-To"),
         )
     }
 
-    private fun readText(p: Part): String = when (val c = runCatching { p.content }.getOrNull()) {
+    private fun readText(p: Part): String = when (val c = p.content) {
         is String -> c
         // Unknown/unsupported charset label: decode with the part's declared charset if Java knows it.
-        is InputStream -> c.use { String(it.readBytes(), com.trimail.data.remote.Charsets2.of(runCatching { p.contentType }.getOrNull())) }
-        else -> ""
+        is InputStream -> c.use { String(it.readBytes(), com.trimail.data.remote.Charsets2.of(p.contentType)) }
+        else -> throw IOException("Yahoo message text could not be decoded")
     }
 
     // ------------------------------------------------------------------ actions
 
-    private fun splitRemote(remoteId: String): Pair<String, Long> {
-        val folder = remoteId.substringBeforeLast('|')
-        val uid = remoteId.substringAfterLast('|').toLongOrNull() ?: error("Bad remote id $remoteId")
-        return folder to uid
+    private fun savedValidity(account: AccountEntity, name: String): Long = when {
+        name.equals(INBOX, ignoreCase = true) -> account.yahooInboxValidity
+        name == SENT -> account.yahooSentValidity
+        else -> 0L // Legacy archive/trash/junk rows never stored their folder's UIDVALIDITY.
     }
+
+    /** Never act on a UID until both the mailbox generation and message identity are verified. */
+    private fun requireMessage(account: AccountEntity, folder: IMAPFolder, msg: MessageEntity, id: YahooUid.RemoteId): Message {
+        check(msg.accountId == account.id) { "Yahoo message belongs to a different account" }
+        YahooUid.verifyGeneration(id, folder.uidValidity, savedValidity(account, id.folder))
+        val m = folder.getMessageByUID(id.uid) ?: error("Yahoo message no longer on server")
+        val liveHeader = msg.messageIdHeader?.takeIf { it.isNotBlank() }?.let { header(m, "Message-ID") }
+        YahooUid.verifyMessage(id, folder.getUID(m), msg.messageIdHeader, liveHeader)
+        YahooUid.verifyGeneration(id, folder.uidValidity, savedValidity(account, id.folder))
+        return m
+    }
+
+    private fun requireSafeMove(store: Store) {
+        val imap = store as IMAPStore
+        YahooUid.requireSafeMove(imap.hasCapability("MOVE"), imap.hasCapability("UIDPLUS"))
+    }
+
+    private fun sameFolder(a: String, b: String) =
+        a == b || (a.equals(INBOX, ignoreCase = true) && b.equals(INBOX, ignoreCase = true))
 
     override suspend fun setRead(account: AccountEntity, msg: MessageEntity, read: Boolean) {
         withContext(Dispatchers.IO) { withStore(account) { store ->
-            val (name, uid) = splitRemote(msg.remoteId)
-            val f = store.getFolder(name) as IMAPFolder
+            val id = YahooUid.parse(msg.remoteId)
+            val f = store.getFolder(id.folder) as IMAPFolder
             f.open(JFolder.READ_WRITE)
             try {
-                f.getMessageByUID(uid)?.setFlag(Flags.Flag.SEEN, read)
+                requireMessage(account, f, msg, id).setFlag(Flags.Flag.SEEN, read)
             } finally {
                 f.close(false)
             }
         } }
     }
 
-    private suspend fun moveTo(account: AccountEntity, msg: MessageEntity, destName: String): String? = withContext(Dispatchers.IO) {
+    private suspend fun moveTo(account: AccountEntity, msg: MessageEntity, destination: String?): String = withContext(Dispatchers.IO) {
         withStore(account) { store ->
-            val (name, uid) = splitRemote(msg.remoteId)
-            if (name.equals(destName, ignoreCase = true)) return@withStore null
-            val src = store.getFolder(name) as IMAPFolder
-            val dest = store.getFolder(destName)
-            if (!dest.exists()) dest.create(JFolder.HOLDS_MESSAGES)
+            val id = YahooUid.parse(msg.remoteId)
+            val destName = destination ?: findJunk(store) ?: error("Yahoo spam folder could not be located")
+            val src = store.getFolder(id.folder) as IMAPFolder
             src.open(JFolder.READ_WRITE)
             try {
-                val m = src.getMessageByUID(uid) ?: return@withStore null
-                val result = runCatching { src.moveUIDMessages(arrayOf(m), dest) }.getOrElse {
-                    // Fallback for servers without MOVE: copy then expunge.
-                    val r = src.copyUIDMessages(arrayOf(m), dest)
-                    m.setFlag(Flags.Flag.DELETED, true)
-                    src.expunge()
-                    r
-                }
-                result?.firstOrNull()?.let { "$destName|${it.uid}" }
+                val m = requireMessage(account, src, msg, id)
+                if (sameFolder(id.folder, destName)) return@withStore remoteId(src, src.uidValidity, id.uid)
+                requireSafeMove(store)
+                val dest = store.getFolder(destName) as IMAPFolder
+                if (!dest.exists()) check(dest.create(JFolder.HOLDS_MESSAGES)) { "Could not create Yahoo destination folder" }
+                // No COPY/DELETE/EXPUNGE fallback: even a failed MOVE response may have
+                // moved the message. Folder-wide expunge could delete unrelated mail.
+                val result = src.moveUIDMessages(arrayOf(m), dest)
+                val assigned = result?.singleOrNull() ?: error("Yahoo did not return a moved message UID; refresh to locate it")
+                remoteId(dest, assigned.uidvalidity, assigned.uid)
             } finally {
                 runCatching { if (src.isOpen) src.close(false) }
             }
@@ -325,43 +483,45 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
     /** One batch of older inbox mail (newest first), on its own connection, from the background worker. */
     override suspend fun backfill(account: AccountEntity): SyncResult? {
-        if (account.yahooInboxLastUid == 0L || account.backfillDone) return null
+        if (account.yahooInboxValidity == 0L || account.backfillDone) return null
         return withContext(Dispatchers.IO) {
             withStore(account) { store ->
                 val inbox = store.getFolder(INBOX) as IMAPFolder
                 inbox.open(JFolder.READ_ONLY)
                 try {
                     // UIDs were reset since the last sync; the next regular sync restarts progress.
-                    if (inbox.uidValidity != account.yahooInboxValidity) return@withStore null
+                    val validity = inbox.uidValidity
+                    if (validity != account.yahooInboxValidity) return@withStore null
                     var low = account.yahooInboxLowUid
                     if (low == 0L) {
                         val c = inbox.messageCount
                         if (c == 0) return@withStore SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)
-                        low = inbox.getUID(inbox.getMessage(max(1, c - INITIAL_INBOX + 1)))
+                        low = YahooUid.checkedUid(inbox.getUID(inbox.getMessage(max(1, c - INITIAL_INBOX + 1))))
                     }
                     if (low <= 1 || account.backfillCount >= BACKFILL_LIMIT) {
                         return@withStore SyncResult(emptyList(), account.copy(yahooInboxLowUid = low, backfillDone = true), initial = false)
                     }
                     val start = max(1L, low - BACKFILL_SCAN)
                     val range = inbox.getMessagesByUID(start, low - 1)
-                    val fp = FetchProfile().apply {
-                        add(UIDFolder.FetchProfileItem.UID); add(FetchProfile.Item.ENVELOPE); add(FetchProfile.Item.FLAGS)
-                        add(FetchProfile.Item.CONTENT_INFO); EXTRA_HEADERS.forEach { add(it) }
+                    if (range.isNotEmpty()) inbox.fetch(range, fullFetchProfile())
+                    val byUid = messagesByUid(inbox, range)
+                    val take = byUid.keys.sortedDescending().take(minOf(BACKFILL_PAGE, BACKFILL_LIMIT - account.backfillCount))
+                    val progress = YahooUid.consumePrefix(low, take, false) { uid ->
+                        parse(account, inbox, byUid.getValue(uid), Folder.INBOX, validity, uid)
                     }
-                    if (range.isNotEmpty()) inbox.fetch(range, fp)
-                    val take = range.sortedByDescending { inbox.getUID(it) }.take(BACKFILL_PAGE)
-                    val older = take.mapNotNull { m -> runCatching { parse(account, inbox, m, Folder.INBOX) }.getOrNull() }
-                    val newLow = take.minOfOrNull { inbox.getUID(it) } ?: start
-                    val count = account.backfillCount + take.size
+                    // A fully scanned empty UID range can be skipped; a failed parse cannot.
+                    val newLow = if (take.isEmpty()) start else progress.cursor
+                    val count = account.backfillCount + progress.values.size
                     SyncResult(
                         messages = emptyList(),
-                        backfill = older,
+                        backfill = progress.values,
                         initial = false,
                         updatedAccount = account.copy(
                             yahooInboxLowUid = newLow,
                             backfillCount = count,
-                            backfillDone = (start == 1L && take.size == range.size) || count >= BACKFILL_LIMIT,
+                            backfillDone = progress.complete && ((start == 1L && take.size == byUid.size) || count >= BACKFILL_LIMIT),
                         ),
+                        incomplete = if (progress.complete) null else "Yahoo older mail download will retry an unreadable message",
                     )
                 } finally {
                     runCatching { inbox.close(false) }
@@ -370,33 +530,53 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         }
     }
 
+    override suspend fun canClean(account: AccountEntity, msg: MessageEntity, requireRead: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            withStore(account) { store ->
+                val id = YahooUid.parse(msg.remoteId)
+                if (!sameFolder(id.folder, INBOX)) return@withStore false
+                val inbox = store.getFolder(id.folder) as IMAPFolder
+                inbox.open(JFolder.READ_ONLY)
+                try {
+                    val m = requireMessage(account, inbox, msg, id)
+                    YahooUid.canClean(m.isSet(Flags.Flag.FLAGGED), m.isSet(Flags.Flag.SEEN), m.isSet(Flags.Flag.DELETED), requireRead)
+                } finally {
+                    inbox.close(false)
+                }
+            }
+        }
+
     override suspend fun cleanMany(account: AccountEntity, msgs: List<MessageEntity>, trash: Boolean): Map<String, String?> =
         withContext(Dispatchers.IO) {
             val destName = if (trash) TRASH else ARCHIVE
             val result = HashMap<String, String?>()
             withStore(account) { store ->
-                val dest = store.getFolder(destName)
-                if (!dest.exists()) dest.create(JFolder.HOLDS_MESSAGES)
-                msgs.groupBy { splitRemote(it.remoteId).first }.forEach { (folderName, group) ->
-                    if (folderName.equals(destName, ignoreCase = true)) return@forEach
+                // Parse every identity before issuing a move; malformed/local-only IDs are not
+                // server messages and must not lead to actions against another UID.
+                val items = msgs.map { it to YahooUid.parse(it.remoteId) }
+                for ((folderName, group) in items.groupBy { it.second.folder }) {
                     val src = store.getFolder(folderName) as IMAPFolder
                     src.open(JFolder.READ_WRITE)
                     try {
-                        group.chunked(200).forEach { chunk ->
-                            val uids = chunk.map { splitRemote(it.remoteId).second }.toLongArray()
-                            val found = src.getMessagesByUID(uids)
-                            val pairs = chunk.zip(found.toList()).filter { it.second != null }
-                            if (pairs.isEmpty()) return@forEach
-                            val arr = pairs.map { it.second!! }.toTypedArray()
-                            val moved = runCatching { src.moveUIDMessages(arr, dest) }.getOrElse {
-                                val r = src.copyUIDMessages(arr, dest)
-                                src.setFlags(arr, javax.mail.Flags(Flags.Flag.DELETED), true)
-                                src.expunge()
-                                r
+                        for (chunk in group.chunked(200)) {
+                            val validated = chunk.map { (entity, id) -> Triple(entity, id, requireMessage(account, src, entity, id)) }
+                            if (sameFolder(folderName, destName)) {
+                                validated.forEach { (entity, id, _) -> result[entity.msgKey] = remoteId(src, src.uidValidity, id.uid) }
+                                continue
                             }
-                            pairs.forEachIndexed { i, (m, _) ->
-                                result[m.msgKey] = moved?.getOrNull(i)?.let { "$destName|${it.uid}" }
-                            }
+                            requireSafeMove(store)
+                            val dest = store.getFolder(destName) as IMAPFolder
+                            if (!dest.exists()) check(dest.create(JFolder.HOLDS_MESSAGES)) { "Could not create Yahoo destination folder" }
+                            // De-duplicate and sort by source UID to keep COPYUID assignments
+                            // aligned with the actual messages submitted to MOVE.
+                            val unique = validated.distinctBy { it.second.uid }.sortedBy { it.second.uid }
+                            val moved = src.moveUIDMessages(unique.map { it.third }.toTypedArray(), dest)
+                            check(moved != null && moved.size == unique.size) { "Yahoo did not return all moved message UIDs; refresh to locate them" }
+                            val assignments = unique.mapIndexed { index, item ->
+                                val assigned = moved[index] ?: error("Yahoo did not return a moved message UID; refresh to locate it")
+                                item.second.uid to remoteId(dest, assigned.uidvalidity, assigned.uid)
+                            }.toMap()
+                            validated.forEach { (entity, id, _) -> result[entity.msgKey] = assignments.getValue(id.uid) }
                         }
                     } finally {
                         runCatching { if (src.isOpen) src.close(false) }
@@ -408,24 +588,22 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
     override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, ARCHIVE)
 
-    @Volatile private var junkName: String? = null
-
-    /** Yahoo's spam folder is "Bulk"; prefer whatever the server marks as \\Junk. */
-    private fun findJunk(store: Store): String =
-        runCatching {
+    /** Yahoo's spam folder is "Bulk"; resolve it for the current account, never another account. */
+    private fun findJunk(store: Store): String? {
+        val marked = try {
             store.defaultFolder.list("*").firstOrNull { f ->
                 (f as? IMAPFolder)?.attributes?.any { it.equals("\\Junk", ignoreCase = true) } == true
             }?.fullName
-        }.getOrNull()
-            ?: listOf("Bulk", "Bulk Mail", "Spam", "Junk").firstOrNull { runCatching { store.getFolder(it).exists() }.getOrDefault(false) }
-            ?: "Bulk"
+        } catch (_: javax.mail.MessagingException) {
+            null
+        }
+        return marked ?: listOf("Bulk", "Bulk Mail", "Spam", "Junk").firstOrNull { store.getFolder(it).exists() }
+    }
 
     override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, INBOX)
 
-    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
-        val name = junkName ?: withContext(Dispatchers.IO) { withStore(account) { findJunk(it) } }.also { junkName = it }
-        return moveTo(account, msg, name)
-    }
+    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, null)
+    override suspend fun restore(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, INBOX)
     override suspend fun trash(account: AccountEntity, msg: MessageEntity): String? = moveTo(account, msg, TRASH)
 
     override suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail = withContext(Dispatchers.IO) {
@@ -456,7 +634,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 if (!sent.exists()) sent.create(JFolder.HOLDS_MESSAGES)
                 built.message.setFlag(Flags.Flag.SEEN, true)
                 val uids = sent.appendUIDMessages(arrayOf<Message>(built.message))
-                uids?.firstOrNull()?.let { sentRemote = "$SENT|${it.uid}" }
+                uids?.firstOrNull()?.let { sentRemote = remoteId(sent, it.uidvalidity, it.uid) }
             }
         }
         RawMail(
@@ -475,11 +653,14 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
     override suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray =
         withContext(Dispatchers.IO) {
             withStore(account) { store ->
-                val (name, uid) = splitRemote(msg.remoteId)
-                val f = store.getFolder(name) as IMAPFolder
+                check(att.messageKey == msg.msgKey) { "Yahoo attachment belongs to a different message" }
+                val id = YahooUid.parse(msg.remoteId)
+                val f = store.getFolder(id.folder) as IMAPFolder
                 f.open(JFolder.READ_ONLY)
                 try {
-                    var part: Part = f.getMessageByUID(uid) ?: error("Message no longer on server")
+                    val message = requireMessage(account, f, msg, id)
+                    (message as? IMAPMessage)?.peek = true
+                    var part: Part = message
                     for (idx in att.remotePartId.split('.').filter { it.isNotEmpty() }) {
                         part = (part.content as Multipart).getBodyPart(idx.toInt())
                     }
@@ -500,7 +681,9 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
             val start = inbox.messageCount
             inbox.addMessageCountListener(object : javax.mail.event.MessageCountAdapter() {
                 override fun messagesAdded(e: javax.mail.event.MessageCountEvent?) = onChange()
+                override fun messagesRemoved(e: javax.mail.event.MessageCountEvent?) = onChange()
             })
+            inbox.addMessageChangedListener { onChange() }
             try {
                 inbox.idle(true)
             } catch (e: javax.mail.MessagingException) {

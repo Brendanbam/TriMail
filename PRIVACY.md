@@ -8,7 +8,7 @@ TriMail is an independent Android email client. Connecting an account allows it 
 
 ## Storage and security
 
-Mail and metadata are cached in Android app-private storage; attachment downloads may be stored in the app's cache and opened in other apps. App passwords are encrypted with an Android Keystore-backed AES-GCM key. The proposed Yahoo OAuth implementation must similarly protect tokens, avoid logging secrets, and support revocation and reconnect. Android application backup is disabled. A device's own security controls remain important; the Room mail database is not independently encrypted by TriMail.
+Mail and metadata are cached in Android app-private storage; attachment downloads may be stored in the app's cache and opened in other apps. Unfinished drafts and copied outgoing attachments are saved in app-private non-backup storage so they can be recovered after closing the app. Drafts remain until sent or discarded, including when their original sending account is disconnected. App passwords are encrypted with an Android Keystore-backed AES-GCM key. The proposed Yahoo OAuth implementation must similarly protect tokens, avoid logging secrets, and support revocation and reconnect. Android application backup is disabled. A device's own security controls remain important; the Room mail database is not independently encrypted by TriMail.
 
 ## External connections and sharing
 
@@ -16,7 +16,7 @@ TriMail communicates directly with Gmail and Yahoo to send and synchronize email
 
 ## Your choices and deletion
 
-Users can choose which accounts to connect, manage rules and optional features, and control loading of remote email content. Removing an account removes local synced mail records and stored credentials; previously exported or cached files may remain until cleared. Clearing app storage or uninstalling removes TriMail's app-private data. Mail already stored at the provider or shared with another app or recipient is not deleted by removing TriMail. Users can manage or revoke authorization with their mail provider.
+Users can choose which accounts to connect, manage rules and optional features, and control loading of remote email content. Removing an account removes local synced mail records, stored credentials, and tracked attachment-cache files. Files previously exported to other apps or orphaned cache files may remain until cleared. Unsent drafts are preserved for recovery; their sending account can be changed or they can be deleted from the composer. Clearing app storage or uninstalling removes TriMail's app-private data. Mail already stored at the provider or shared with another app or recipient is not deleted by removing TriMail. Users can manage or revoke authorization with their mail provider.
 
 ## Privacy inquiries
 

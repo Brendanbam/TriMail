@@ -95,6 +95,8 @@ class AutoCleanViewModel @Inject constructor(
 ) : ViewModel() {
 
     val settings = settingsRepo.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val history = repo.observeCleanHistory().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val pending = repo.observePendingActions().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val senders = repo.observeNeverOpenedSenders().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val preview = MutableStateFlow(CleanPlan(emptyList()))
     val working = MutableStateFlow(false)
@@ -122,8 +124,14 @@ class AutoCleanViewModel @Inject constructor(
         working.value = true
         val n = runCatching { coordinator.cleanNow() }.getOrElse { _msg.tryEmit(it.message ?: "Clean failed"); -1 }
         working.value = false
-        if (n >= 0) _msg.tryEmit(if (n == 0) "Inbox already tidy ✨" else "Tidied $n message${if (n == 1) "" else "s"}")
+        if (n >= 0) _msg.tryEmit("$n moves confirmed by your mail providers. Pending changes are shown separately.")
         refreshPreview()
+    }
+
+    fun undo(key: String) = viewModelScope.launch {
+        runCatching { repo.undoClean(key) }
+            .onSuccess { _msg.tryEmit("Restore requested — check pending changes or your inbox") }
+            .onFailure { _msg.tryEmit(it.message ?: "Restore failed") }
     }
 
     fun unsubscribe(s: SenderStat) = viewModelScope.launch {
@@ -149,6 +157,8 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
     val s = all.autoClean
     val plan by vm.preview.collectAsState()
     val senders by vm.senders.collectAsState()
+    val history by vm.history.collectAsState()
+    val pending by vm.pending.collectAsState()
     val handled by vm.handledSenders.collectAsState()
     val working by vm.working.collectAsState()
     val snackbar = remember { SnackbarHostState() }
@@ -250,6 +260,22 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                 }
             }
 
+            item {
+                DeckSectionLabel("Cleanup history")
+                Text("Server-confirmed moves only. Restore individual messages to your inbox.", color = deck.textMuted,
+                    style = MaterialTheme.typography.bodySmall)
+                if (pending > 0) Text("$pending mail changes pending (all mail actions)", color = deck.textMuted,
+                    style = MaterialTheme.typography.labelSmall)
+                if (history.isEmpty()) Text("No confirmed cleanup moves yet.", color = deck.textMuted)
+            }
+            items(history, key = { "clean:" + it.key }) { entry ->
+                DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 12.dp) {
+                    Text(entry.subject.ifBlank { "(no subject)" }, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("${entry.action.title} · ${relativeTime(entry.cleanedAt)}", color = deck.textMuted,
+                        style = MaterialTheme.typography.labelSmall)
+                    if (entry.canRestore) PillButton("Restore to inbox", { vm.undo(entry.key) }, color = deck.textMuted)
+                }
+            }
             item {
                 DeckSectionLabel("Senders you never open")
                 Text(

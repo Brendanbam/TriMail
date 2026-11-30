@@ -41,6 +41,7 @@ interface MailRepository {
     suspend fun refreshPackageStatuses(): Int
     suspend fun archive(key: String)
     suspend fun trash(key: String)
+    suspend fun restore(key: String)
     /** Reports the conversation as spam (Gmail Report spam / Yahoo Bulk folder). */
     suspend fun reportSpam(key: String)
     /** Blocks the sender (future mail goes to spam) and reports this conversation. Returns the blocked address. */
@@ -56,6 +57,7 @@ interface MailRepository {
     suspend fun unsnooze(key: String)
     suspend fun setPinned(key: String, pinned: Boolean)
     suspend fun dismissFollowUp(key: String)
+    suspend fun restoreFollowUp(key: String)
     suspend fun unsubscribe(key: String): UnsubscribeOutcome
     suspend fun send(draft: Draft)
     suspend fun quickReply(key: String, text: String)
@@ -64,10 +66,14 @@ interface MailRepository {
     /** Retries server changes that failed earlier (offline etc.). Returns how many went through. */
     suspend fun replayPending(): Int
     fun observePendingActions(): Flow<Int>
+    fun observeFailedActions(): Flow<Int>
+    suspend fun retryFailedActions()
 
     // Auto-Clean
     suspend fun planAutoClean(settings: AutoCleanSettings): CleanPlan
     suspend fun executeAutoClean(plan: CleanPlan): Int
+    fun observeCleanHistory(): Flow<List<com.trimail.domain.model.CleanHistoryItem>>
+    suspend fun undoClean(key: String)
     fun observeNeverOpenedSenders(): Flow<List<SenderStat>>
     /** Adds an auto-archive rule for the sender and archives what's already in the inbox. */
     suspend fun autoArchiveSender(email: String): Int

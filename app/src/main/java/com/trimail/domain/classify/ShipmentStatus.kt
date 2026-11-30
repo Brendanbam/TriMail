@@ -125,7 +125,12 @@ object ShipmentStatus {
      */
     fun readLivePage(trackingNumber: String, pageText: String, now: Long = System.currentTimeMillis()): com.trimail.domain.model.LiveCheck? {
         if (pageText.isBlank()) return null
-        val at = pageText.indexOf(trackingNumber).takeIf { it >= 0 } ?: pageText.indexOf(trackingNumber.takeLast(10)).takeIf { it >= 0 } ?: 0
+        // The WebView may still show the preceding parcel while a new carrier page loads.
+        // Never promote a status until this page identifies the requested tracking number.
+        if (trackingNumber.length < 10) return null
+        val at = pageText.indexOf(trackingNumber, ignoreCase = true).takeIf { it >= 0 }
+            ?: pageText.indexOf(trackingNumber.takeLast(10), ignoreCase = true).takeIf { it >= 0 }
+            ?: return null
         val window = pageText.substring(at, (at + 5000).coerceAtMost(pageText.length))
         val lines = window.lines().map { it.trim() }.filter { it.isNotEmpty() && it.length < 300 }
         val eta = pageEta(lines)

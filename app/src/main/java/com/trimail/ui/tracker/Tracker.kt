@@ -428,6 +428,9 @@ private fun LiveChecker(
         for (p in queue) {
             onChecking(p.number)
             val result = kotlinx.coroutines.withTimeoutOrNull(25_000) {
+                w.stopLoading()
+                w.loadUrl("about:blank")
+                kotlinx.coroutines.delay(500)
                 w.loadUrl(p.url)
                 kotlinx.coroutines.delay(3_000)
                 var found: com.trimail.domain.model.LiveCheck? = null
