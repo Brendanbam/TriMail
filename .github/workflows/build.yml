@@ -37,6 +37,9 @@ jobs:
             echo "::warning::KEYSTORE_BASE64 secret not set — APK will be signed with a throwaway debug key. Obtainium updates and Google sign-in need a stable key; see README."
           fi
 
+      - name: Test Waiting On database queries
+        run: python3 tests/test_waiting_on.py
+
       - name: Build release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
