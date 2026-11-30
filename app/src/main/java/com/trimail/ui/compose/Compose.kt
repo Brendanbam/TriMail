@@ -217,6 +217,10 @@ class ComposeViewModel @Inject constructor(
         }
     }
 
+    fun clearSuggestions() {
+        if (state.value.suggestFor != null) state.update { it.copy(suggestFor = null, suggestions = emptyList()) }
+    }
+
     private var sendJob: kotlinx.coroutines.Job? = null
 
     /** Cancels a send during the Undo window; the message stays open for editing. */
@@ -403,7 +407,7 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
                 if (s.suggestFor == "bcc") Suggestions(s.suggestions, vm::pickSuggestion)
             }
             OutlinedTextField(
-                value = s.subject, onValueChange = { v -> vm.update { it.copy(subject = v) } }, label = { Text("Subject") },
+                value = s.subject, onValueChange = { v -> vm.update { it.copy(subject = v, suggestFor = null, suggestions = emptyList()) } }, label = { Text("Subject") },
                 singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
             )
             // Pill markdown toolbar (light markdown → HTML on send)
@@ -421,7 +425,7 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
                 IconButton(onClick = { wrap("[", "](https://)") }) { Icon(Icons.Default.Link, "Link") }
             }
             OutlinedTextField(
-                value = body, onValueChange = { body = it }, placeholder = { Text("Write your message…") },
+                value = body, onValueChange = { body = it; vm.clearSuggestions() }, placeholder = { Text("Write your message…") },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp), shape = Deck.containerShape, colors = fieldColors,
             )
             if (s.files.isNotEmpty()) {

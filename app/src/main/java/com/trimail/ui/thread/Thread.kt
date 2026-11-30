@@ -368,7 +368,9 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
 
             // ---- smart extraction cards above the conversation
             if (inviteMsg != null && invite != null) {
-                item(key = "invite") { InviteCard(invite, onRsvp = { vm.rsvp(inviteMsg.key, it) }, onAdd = { addToCalendar(ctx, invite) }) }
+                // No RSVP buttons on your own meetings.
+                val mine = invite.organizerEmail?.equals(accountMap[inviteMsg.accountId]?.email, ignoreCase = true) == true
+                item(key = "invite") { InviteCard(invite, rsvp = invite.canRsvp && !mine, onRsvp = { vm.rsvp(inviteMsg.key, it) }, onAdd = { addToCalendar(ctx, invite) }) }
             }
             if (head.folder == com.trimail.domain.model.Folder.SPAM) {
                 item(key = "spam") {
@@ -669,7 +671,7 @@ fun formatSize(bytes: Long): String = when {
 // ---------------------------------------------------------------- meeting invites
 
 @Composable
-private fun InviteCard(invite: CalendarInvite, onRsvp: (CalendarInvite.Companion.Rsvp) -> Unit, onAdd: () -> Unit) {
+private fun InviteCard(invite: CalendarInvite, rsvp: Boolean, onRsvp: (CalendarInvite.Companion.Rsvp) -> Unit, onAdd: () -> Unit) {
     val tint = Color(0xFF3B82F6)
     DeckCard(tint = tint, modifier = Modifier.fillMaxWidth()) {
         CardHeader(Icons.Default.Event, if (invite.isCancelled) "Event cancelled" else "Meeting invite", if (invite.isCancelled) Color(0xFFEF4444) else tint)
@@ -682,7 +684,7 @@ private fun InviteCard(invite: CalendarInvite, onRsvp: (CalendarInvite.Companion
         }
         Spacer(Modifier.height(10.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (invite.canRsvp) {
+            if (rsvp) {
                 PillButton("Accept", { onRsvp(CalendarInvite.Companion.Rsvp.ACCEPT) }, color = Color(0xFF10B981), filled = true)
                 PillButton("Maybe", { onRsvp(CalendarInvite.Companion.Rsvp.TENTATIVE) }, color = Color(0xFFF59E0B))
                 PillButton("Decline", { onRsvp(CalendarInvite.Companion.Rsvp.DECLINE) }, color = Color(0xFFEF4444))
@@ -738,10 +740,11 @@ private fun printThread(ctx: android.content.Context, subject: String, thread: L
             val pm = ctx.getSystemService(android.content.Context.PRINT_SERVICE) as? android.print.PrintManager ?: return
             val name = subject.ifBlank { "Email" }.replace(Regex("[^\\w .-]"), "").take(60).ifBlank { "Email" }
             runCatching { pm.print(name, view.createPrintDocumentAdapter(name), android.print.PrintAttributes.Builder().build()) }
-            printing.remove(view)
         }
     }
-    printing += web // keep it alive until the print dialog has the document
+    // Keep the last few alive: the print dialog keeps reading from the page after it opens.
+    printing += web
+    while (printing.size > 3) printing.removeAt(0).destroy()
     web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
 }
 

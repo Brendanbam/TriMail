@@ -57,7 +57,7 @@ abstract class MessageDao {
 
     @Query(
         """
-        SELECT $LIGHT_COLUMNS FROM messages WHERE pinned = 1 AND folder != 'TRASH'
+        SELECT $LIGHT_COLUMNS FROM messages WHERE pinned = 1 AND folder NOT IN ('TRASH', 'SPAM')
           AND (:accountId IS NULL OR accountId = :accountId)
         ORDER BY dateMillis DESC
         """
@@ -69,7 +69,7 @@ abstract class MessageDao {
         """
         SELECT $LIGHT_COLUMNS FROM messages m
         WHERE m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
-          AND m.folder != 'TRASH' AND m.dateMillis > :since
+          AND m.folder NOT IN ('TRASH', 'SPAM') AND m.dateMillis > :since
           AND (:accountId IS NULL OR m.accountId = :accountId)
           AND NOT EXISTS (
               SELECT 1 FROM messages r
@@ -114,10 +114,10 @@ abstract class MessageDao {
     )
     abstract fun search(query: String, accountId: String?): Flow<List<MessageEntity>>
 
-    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE tracking IS NOT NULL AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 200")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE tracking IS NOT NULL AND folder NOT IN ('TRASH', 'SPAM') ORDER BY dateMillis DESC LIMIT 200")
     abstract fun observePackages(): Flow<List<MessageEntity>>
 
-    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE category = 'BILLS' AND isOutgoing = 0 AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 200")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE category = 'BILLS' AND isOutgoing = 0 AND folder NOT IN ('TRASH', 'SPAM') ORDER BY dateMillis DESC LIMIT 200")
     abstract fun observeBills(): Flow<List<MessageEntity>>
 
     @Query(
@@ -132,7 +132,7 @@ abstract class MessageDao {
     @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE notified = 0 AND isOutgoing = 0 AND isRead = 0 AND muted = 0 AND folder = 'INBOX' AND snoozedUntil IS NULL")
     abstract suspend fun pendingNotifications(): List<MessageEntity>
 
-    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE isOutgoing = 0 AND folder != 'TRASH' ORDER BY dateMillis DESC LIMIT 3000")
+    @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE isOutgoing = 0 AND folder NOT IN ('TRASH', 'SPAM') ORDER BY dateMillis DESC LIMIT 3000")
     abstract suspend fun recentIncoming(): List<MessageEntity>
 
     @Query("SELECT remoteId FROM messages WHERE accountId = :accountId AND folder = 'INBOX' AND remoteId LIKE 'Inbox|%' AND dateMillis >= :since")
@@ -154,14 +154,14 @@ abstract class MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE snoozedUntil IS NOT NULL")
     abstract fun countSnoozed(): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM messages WHERE pinned = 1 AND folder != 'TRASH'")
+    @Query("SELECT COUNT(*) FROM messages WHERE pinned = 1 AND folder NOT IN ('TRASH', 'SPAM')")
     abstract fun countPinned(): Flow<Int>
 
     @Query(
         """
         SELECT COUNT(*) FROM messages m
         WHERE m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
-          AND m.folder != 'TRASH' AND m.dateMillis > :since
+          AND m.folder NOT IN ('TRASH', 'SPAM') AND m.dateMillis > :since
           AND NOT EXISTS (
               SELECT 1 FROM messages r
               WHERE r.threadKey = m.threadKey AND r.isOutgoing = 1 AND r.dateMillis > m.dateMillis
@@ -217,7 +217,7 @@ abstract class MessageDao {
         """
         SELECT COUNT(*) FROM messages m
         WHERE m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
-          AND m.folder != 'TRASH' AND m.dateMillis > :since
+          AND m.folder NOT IN ('TRASH', 'SPAM') AND m.dateMillis > :since
           AND NOT EXISTS (
               SELECT 1 FROM messages r
               WHERE r.threadKey = m.threadKey AND r.isOutgoing = 1 AND r.dateMillis > m.dateMillis
