@@ -56,6 +56,11 @@ class ShipmentStatusTest {
 }
 
 class LiveTrackingTest {
+    @org.junit.Test fun ignoresPreviousPackagePage() {
+        val page = "Tracking 385573747699\nYour item was delivered in or at the mailbox on November 30."
+        org.junit.Assert.assertNull(com.trimail.domain.classify.ShipmentStatus.readLivePage("9436250206079013099283", page))
+    }
+
     @org.junit.Test fun uspsPage() {
         val page = """
             USPS Tracking®

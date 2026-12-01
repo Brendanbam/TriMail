@@ -43,6 +43,10 @@ object AutoCleaner {
         return age > days * DAY
     }
 
+    /** Re-evaluate queued cleanups; disabling automatic cleaning cancels scheduled intents. */
+    fun shouldExecute(m: EmailMessage, s: AutoCleanSettings, now: Long, action: CleanAction, automatic: Boolean): Boolean =
+        (!automatic || s.enabled) && shouldClean(m, s, now) && actionFor(m.category, s) == action
+
     fun plan(candidates: List<EmailMessage>, s: AutoCleanSettings, now: Long): CleanPlan =
         CleanPlan(
             candidates.filter { shouldClean(it, s, now) }

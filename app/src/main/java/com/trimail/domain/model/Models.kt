@@ -126,6 +126,8 @@ data class EmailMessage(
     val billDueDate: String?,
     val billAmount: String?,
     val calendar: String? = null,
+    val replyTo: String? = null,
+    val followUpDismissed: Boolean = false,
 ) {
     val displayFrom: String get() = fromName.ifBlank { fromEmail }
 }
@@ -163,7 +165,7 @@ enum class ThemeMode { SYSTEM, LIGHT, DARK }
 /** How remote images in emails are handled. */
 enum class ImageMode(val title: String, val description: String) {
     SMART("Smart", "Show images, strip tracking pixels, block everything only on suspicious emails"),
-    ALWAYS("Always show", "Load every image, including trackers"),
+    ALWAYS("Always show", "Load every image, including trackers, except suspicious emails until you tap Show images"),
     BLOCK("Always block", "Block remote images until you tap Show images"),
 }
 
@@ -200,9 +202,11 @@ data class AutoCleanSettings(
     val promoAction: CleanAction = CleanAction.ARCHIVE,
 )
 
+data class CleanHistoryItem(val key: String, val subject: String, val action: CleanAction, val cleanedAt: Long, val canRestore: Boolean)
+
 data class CleanItem(val key: String, val accountId: String, val category: Category, val action: CleanAction)
 
-data class CleanPlan(val items: List<CleanItem>) {
+data class CleanPlan(val items: List<CleanItem>, val manualSenderArchive: Boolean = false, val automatic: Boolean = false) {
     val size: Int get() = items.size
     val byCategory: Map<Category, Int> get() = items.groupingBy { it.category }.eachCount()
 }

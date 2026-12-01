@@ -29,6 +29,7 @@ import com.trimail.ui.theme.Deck
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.trimail.domain.classify.EmailSafety
+import com.trimail.domain.classify.ImagePolicy
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -264,7 +265,7 @@ fun MessageRow(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             AccountBadge(account)
-            if (m.needsReply && !m.isOutgoing) StatusPill("Needs reply", Color(0xFFF59E0B), Icons.Default.QuestionAnswer)
+            if (m.needsReply && !m.isOutgoing && !m.followUpDismissed) StatusPill("Needs reply", Color(0xFFF59E0B), Icons.Default.QuestionAnswer)
             if (waiting) StatusPill("Waiting on", Color(0xFF14B8A6), Icons.Default.HourglassTop)
             if (m.category != Category.PRIMARY && !m.isOutgoing) CategoryChip(m.category)
             m.tracking.firstOrNull()?.let { t ->
@@ -451,9 +452,6 @@ private class EmailFrame(context: Context, val web: WebView) : FrameLayout(conte
     override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) = Unit
 }
 
-/** What remote content an email may load. */
-enum class ImagePolicy { ALLOW_ALL, BLOCK_TRACKERS, BLOCK_ALL }
-
 private class SandboxClient(@Volatile var policy: ImagePolicy) : WebViewClient() {
     override fun onPageFinished(view: WebView, url: String?) {
         (view as? EmailWebView)?.let { w ->
@@ -465,6 +463,8 @@ private class SandboxClient(@Volatile var policy: ImagePolicy) : WebViewClient()
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+        // Don't let an automated redirect/meta refresh launch another app or leak an open event.
+        if (!request.isForMainFrame || !request.hasGesture()) return true
         val uri = request.url
         val ctx = view.context
         // Only web, email and phone links leave the app; intent:, file:, market: etc. are ignored.
@@ -503,9 +503,13 @@ fun HtmlMessageView(html: String, policy: ImagePolicy, modifier: Modifier = Modi
     val body = remember(html, policy) {
         if (policy == ImagePolicy.BLOCK_TRACKERS) EmailSafety.stripTrackers(html).first else html
     }
-    val doc = remember(body) {
+    val doc = remember(body, policy) {
+        // Inline content stays visible offline. Scripts, frames, form posts and unexpected
+        // schemes are never permitted; network access also has an independent WebSettings gate.
+        val resources = if (policy == ImagePolicy.BLOCK_ALL) "data:" else "data: https: http:"
+        val styles = if (policy == ImagePolicy.BLOCK_ALL) "'unsafe-inline'" else "'unsafe-inline' https: http:"
         """<!doctype html><html><head><meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src $resources; style-src $styles; font-src $resources; media-src $resources; script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>html,body{height:auto!important;min-height:0!important;overflow:visible!important}
         #tm-root{display:flow-root} table[height="100%"],table[style*="height:100%"],table[style*="height: 100%"]{height:auto!important}

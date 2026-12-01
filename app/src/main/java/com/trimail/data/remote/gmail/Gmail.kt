@@ -13,10 +13,11 @@ import com.trimail.data.local.AccountEntity
 import com.trimail.data.local.AttachmentEntity
 import com.trimail.data.local.MessageEntity
 import com.trimail.data.remote.Addresses
+import com.trimail.data.remote.CleanupProtectedException
 import com.trimail.data.remote.Keys
+import com.trimail.data.remote.KnownIds
 import com.trimail.data.remote.MailProvider
 import com.trimail.data.remote.MimeComposer
-import com.trimail.data.remote.RawAttachment
 import com.trimail.data.remote.RawMail
 import com.trimail.data.remote.SyncResult
 import com.trimail.domain.model.Draft
@@ -24,6 +25,7 @@ import com.trimail.domain.model.Folder
 import com.trimail.domain.model.ReauthRequiredException
 import com.trimail.domain.util.HtmlText
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -33,14 +35,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -49,6 +47,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.Base64
 import java.util.Properties
 import javax.inject.Inject
@@ -118,6 +117,7 @@ class GmailAuth @Inject constructor(@ApplicationContext private val context: Con
 @Singleton
 class GmailApi @Inject constructor(private val http: OkHttpClient, private val json: Json) {
     private val base = "https://gmail.googleapis.com/gmail/v1/users/me"
+    private val sendHttp = gmailSendClient(http)
 
     /** Spaces every Gmail request (all accounts, sync + background) to stay well under Google's per-minute quota. */
     private val gate = kotlinx.coroutines.sync.Mutex()
@@ -134,36 +134,40 @@ class GmailApi @Inject constructor(private val http: OkHttpClient, private val j
 
     private companion object { const val MIN_GAP_MS = 110L }
 
-    suspend fun get(token: String, path: String, params: List<Pair<String, String>> = emptyList()): JsonObject {
+    suspend fun get(
+        token: String, path: String, params: List<Pair<String, String>> = emptyList(),
+        retryRateLimit: Boolean = true,
+    ): JsonObject {
         val url = (base + path).toHttpUrl().newBuilder().apply {
             params.forEach { (k, v) -> addQueryParameter(k, v) }
         }.build()
-        return execute(Request.Builder().url(url).header("Authorization", "Bearer $token").build())
+        return execute(Request.Builder().url(url).header("Authorization", "Bearer $token").build(), retryRateLimit)
     }
 
-    suspend fun post(token: String, path: String, body: JsonObject = JsonObject(emptyMap())): JsonObject {
+    suspend fun post(token: String, path: String, body: JsonObject = JsonObject(emptyMap()), sendOnce: Boolean = false): JsonObject {
+        val requestBody = body.toString().toRequestBody("application/json".toMediaType())
         val req = Request.Builder().url(base + path)
             .header("Authorization", "Bearer $token")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .post(if (sendOnce) gmailOneShotBody(requestBody) else requestBody)
             .build()
-        return execute(req)
+        return execute(req, client = if (sendOnce) sendHttp else http)
     }
 
     /** Runs a request, waiting and retrying (1s, 2s, 4s, 8s, 16s) whenever Gmail says to slow down. */
-    private suspend fun execute(req: Request): JsonObject {
+    private suspend fun execute(req: Request, retryRateLimit: Boolean = true, client: OkHttpClient = http): JsonObject {
         var wait = 1_000L
         repeat(6) { attempt ->
             try {
                 pace()
                 return withContext(Dispatchers.IO) {
-                    http.newCall(req).execute().use { r ->
+                    client.newCall(req).execute().use { r ->
                         val s = r.body?.string().orEmpty()
                         if (!r.isSuccessful) throw GmailHttpException(r.code, s)
                         if (s.isBlank()) JsonObject(emptyMap()) else json.parseToJsonElement(s).jsonObject
                     }
                 }
             } catch (e: GmailHttpException) {
-                if (!e.isRateLimit || attempt == 5) throw e
+                if (!retryRateLimit || !e.isRateLimit || attempt == 5) throw e
                 delay(wait + (0..500).random())
                 wait *= 2
             }
@@ -171,10 +175,6 @@ class GmailApi @Inject constructor(private val http: OkHttpClient, private val j
         error("unreachable")
     }
 }
-
-private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
-private fun JsonObject.arr(k: String): JsonArray = (this[k] as? JsonArray) ?: JsonArray(emptyList())
-private fun JsonObject.obj(k: String): JsonObject? = this[k] as? JsonObject
 
 @Singleton
 class GmailProvider @Inject constructor(
@@ -184,6 +184,10 @@ class GmailProvider @Inject constructor(
 
     private val initialInbox = 120
     private val initialSent = 60
+    private val initialSpam = 60
+    private val initialTrash = 60
+
+    private class ExpiredHistoryException : Exception()
 
     private companion object {
         const val BACKFILL_PAGE = 100
@@ -201,17 +205,17 @@ class GmailProvider @Inject constructor(
         }
     }
 
-    override suspend fun sync(account: AccountEntity, known: com.trimail.data.remote.KnownIds): SyncResult = withToken(account) { token ->
+    override suspend fun sync(account: AccountEntity, known: KnownIds): SyncResult = withToken(account) { token ->
         val history = account.gmailHistoryId
         if (history == null) fullSync(token, account, known) else try {
             incrementalSync(token, account, history, known)
-        } catch (e: GmailHttpException) {
-            if (e.code == 404) fullSync(token, account, known) else throw e
+        } catch (_: ExpiredHistoryException) {
+            fullSync(token, account, known)
         }
     }
 
     /** One page of older inbox mail; runs from the background worker so refresh stays fast. */
-    override suspend fun backfill(account: AccountEntity): SyncResult? {
+    override suspend fun backfill(account: AccountEntity, known: KnownIds): SyncResult? {
         if (account.gmailHistoryId == null || account.backfillDone) return null
         return withToken(account) { token ->
             if (account.backfillCount >= BACKFILL_LIMIT) return@withToken SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)
@@ -219,11 +223,12 @@ class GmailProvider @Inject constructor(
             val pageToken = account.gmailBackfillToken ?: listPage(token, "INBOX", initialInbox, null).second
                 ?: return@withToken SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)
             val (ids, next) = listPage(token, "INBOX", BACKFILL_PAGE, pageToken)
-            val older = fetchAll(token, account, ids)
+            val older = fetchGmailBatch(ids) { id -> fetchMessage(token, account, id) }
+            if (!older.complete) throw IOException("Gmail asked TriMail to slow down — older mail will be retried")
             val count = account.backfillCount + ids.size
             SyncResult(
                 messages = emptyList(),
-                backfill = older,
+                backfill = older.kept,
                 initial = false,
                 updatedAccount = account.copy(
                     gmailBackfillToken = next,
@@ -236,132 +241,115 @@ class GmailProvider @Inject constructor(
 
     private suspend fun listPage(token: String, label: String, max: Int, pageToken: String?): Pair<List<String>, String?> {
         val params = mutableListOf("labelIds" to label, "maxResults" to max.toString())
+        if (label == "SPAM" || label == "TRASH") params += "includeSpamTrash" to "true"
         pageToken?.let { params += "pageToken" to it }
         val resp = api.get(token, "/messages", params)
         return resp.arr("messages").mapNotNull { it.jsonObject.str("id") } to resp.str("nextPageToken")
     }
 
-    private suspend fun fullSync(token: String, account: AccountEntity, known: com.trimail.data.remote.KnownIds): SyncResult {
-        val profile = api.get(token, "/profile")
-        val historyId = profile.str("historyId")
+    private suspend fun fullSync(token: String, account: AccountEntity, known: KnownIds): SyncResult {
+        // Read the mailbox cursor BEFORE listing/fetching. Changes during this download are
+        // then replayed on the next incremental sync rather than lost.
+        val historyId = api.get(token, "/profile").str("historyId")
+            ?: throw IOException("Gmail profile returned no history cursor")
         val (inboxIds, nextInbox) = listPage(token, "INBOX", initialInbox, null)
-        val ids = (inboxIds + listIds(token, "SENT", initialSent)).distinct()
-        val have = known.of(ids)
-        val (msgs, complete) = fetchSome(token, account, ids.filter { it !in have })
-        if (!complete) {
-            // Keep what we got; stay in "first sync" mode so the next sync finishes the job (skipping saved ones).
+        val recent = inboxIds +
+            listPage(token, "SENT", initialSent, null).first +
+            listPage(token, "SPAM", initialSpam, null).first +
+            listPage(token, "TRASH", initialTrash, null).first
+
+        // The bounded newest-folder windows are NOT the set of messages still on Gmail.
+        // Revalidate every cached message on a reset (also after an interrupted first sync)
+        // to discover archived, trashed, starred/unstarred, or permanently deleted messages.
+        val ids = fullSyncIds(recent, known.all())
+        val fetched = fetchGmailBatch(ids) { id -> fetchMessage(token, account, id) }
+        val msgs = fetched.kept
+        val gone = fetched.confirmedMissing.toList()
+        if (!fetched.complete) {
+            // Only explicitly checked IDs may be removed; leave the history/backfill cursor
+            // unchanged until the entire reconciliation succeeds.
             return SyncResult(
                 msgs, account, initial = true,
-                incomplete = "Gmail asked TriMail to slow down — first download is ${msgs.size + have.size} of ${ids.size}, finishing on the next sync",
+                deletedRemoteIds = gone,
+                incomplete = "Gmail asked TriMail to slow down — checked ${fetched.values.size} of ${ids.size} messages, finishing on the next sync",
             )
         }
         return SyncResult(
             msgs,
             account.copy(gmailHistoryId = historyId, gmailBackfillToken = nextInbox, backfillCount = 0, backfillDone = nextInbox == null),
             initial = true,
+            deletedRemoteIds = gone,
             resetBackfill = true,
         )
     }
 
     /**
-     * Applies Gmail's change log. Label changes (read/unread, archive, trash, spam) are applied locally
-     * from the log itself; only genuinely new messages are downloaded. Re-downloading every relabelled
-     * message is what used to blow through Gmail's quota after a big archive.
+     * Gmail history is chronological, but label add/remove arrays within a record are unordered.
+     * Use complete folder/flag snapshots where available; query labels only when ambiguous.
      */
-    private suspend fun incrementalSync(token: String, account: AccountEntity, startHistoryId: String, known: com.trimail.data.remote.KnownIds): SyncResult {
-        val added = LinkedHashSet<String>()      // new messages (or moved back into view) -> download if we don't have them
-        val refetch = LinkedHashSet<String>()    // restored from trash/spam: download to learn where they went
-        val deleted = LinkedHashSet<String>()
-        val moves = HashMap<String, com.trimail.data.remote.FolderMove>()
-        val reads = HashMap<String, Boolean>()
+    private suspend fun incrementalSync(token: String, account: AccountEntity, startHistoryId: String, known: KnownIds): SyncResult {
+        val changes = GmailHistoryChanges()
         var pageToken: String? = null
         var latest = startHistoryId
         do {
             val params = mutableListOf("startHistoryId" to startHistoryId, "maxResults" to "500")
             pageToken?.let { params += "pageToken" to it }
-            val resp = api.get(token, "/history", params)
-            resp.str("historyId")?.let { latest = it }
-            for (h in resp.arr("history")) {
-                val ho = h.jsonObject
-                ho.arr("messagesAdded").forEach { it.jsonObject.obj("message")?.str("id")?.let(added::add) }
-                ho.arr("messagesDeleted").forEach { it.jsonObject.obj("message")?.str("id")?.let(deleted::add) }
-                ho.arr("labelsAdded").forEach { rec ->
-                    val id = rec.jsonObject.obj("message")?.str("id") ?: return@forEach
-                    for (l in rec.jsonObject.arr("labelIds").map { it.jsonPrimitive.content }) when (l) {
-                        "UNREAD" -> reads[id] = false
-                        "INBOX" -> { moves[id] = com.trimail.data.remote.FolderMove.TO_INBOX; added += id }
-                        "TRASH" -> moves[id] = com.trimail.data.remote.FolderMove.TO_TRASH
-                        "SPAM" -> moves[id] = com.trimail.data.remote.FolderMove.TO_SPAM
-                    }
-                }
-                ho.arr("labelsRemoved").forEach { rec ->
-                    val id = rec.jsonObject.obj("message")?.str("id") ?: return@forEach
-                    for (l in rec.jsonObject.arr("labelIds").map { it.jsonPrimitive.content }) when (l) {
-                        "UNREAD" -> reads[id] = true
-                        "INBOX" -> moves[id] = com.trimail.data.remote.FolderMove.ARCHIVE_IF_INBOX
-                        "TRASH", "SPAM" -> { deleted -= id; refetch += id }
-                    }
-                }
+            val resp = try {
+                api.get(token, "/history", params)
+            } catch (e: GmailHttpException) {
+                // Only this endpoint's 404 means the history cursor expired. A missing
+                // attachment/body must not accidentally trigger full-mailbox reconciliation.
+                if (e.code == 404) throw ExpiredHistoryException()
+                throw e
             }
+            resp.str("historyId")?.let { latest = it }
+            resp.arr("history").forEach { changes.applyRecord(it.jsonObject) }
             pageToken = resp.str("nextPageToken")
         } while (pageToken != null)
 
-        val have = known.of((added + refetch).toList())
-        val toFetch = (added.filter { it !in have } + refetch).distinct().filter { it !in deleted }
-        val (msgs, complete) = fetchSome(token, account, toFetch)
-        // Fetched but not kept = now spam/draft, or already gone: remove locally too.
-        val kept = msgs.mapTo(HashSet()) { it.remoteId }
-        val dropped = if (complete) toFetch.filter { it !in kept } else emptyList()
+        val plan = changes.plan(known.of(changes.lookupIds))
+        val fetched = fetchGmailBatch(plan.downloadIds) { id -> fetchMessage(token, account, id) }
+        // A labels-only fetch avoids redownloading large bodies for bulk moves. Do not make
+        // further requests if new-message download already hit a quota limit.
+        val refreshed = if (fetched.complete) fetchGmailBatch(plan.labelRefreshIds) { id ->
+            getMessage(token, id, "minimal")?.labelSet()?.takeIf { gmailFolder(it) != null }
+        } else GmailBatch<Set<String>>(emptyMap(), false)
+        val complete = fetched.complete && refreshed.complete
+        val moves = plan.folderMoves.toMutableMap()
+        val reads = plan.readStates.toMutableMap()
+        val stars = plan.starStates.toMutableMap()
+        for ((id, labels) in refreshed.values) {
+            if (labels == null) continue
+            moves[id] = requireNotNull(gmailFolder(labels)).gmailMove()
+            reads[id] = "UNREAD" !in labels
+            stars[id] = "STARRED" in labels
+        }
+        val gone = (plan.deletedIds + fetched.confirmedMissing + refreshed.confirmedMissing).toList()
         return SyncResult(
-            msgs,
-            // Cut short by Gmail: keep the old position so the rest is picked up next time (already-saved ones are skipped).
-            account.copy(gmailHistoryId = if (complete) latest else startHistoryId),
+            fetched.kept,
+            account.copy(gmailHistoryId = if (refreshed.complete) fetched.cursor(startHistoryId, latest) else startHistoryId),
             initial = false,
-            deletedRemoteIds = deleted.toList() + dropped,
-            readStates = reads.filterKeys { it !in deleted },
-            folderMoves = moves.filterKeys { it !in deleted && it !in kept },
-            incomplete = if (complete) null else "Gmail asked TriMail to slow down — got ${msgs.size} of ${toFetch.size} new emails, the rest come on the next sync",
+            deletedRemoteIds = gone,
+            readStates = reads,
+            folderMoves = moves,
+            starStates = stars,
+            incomplete = if (complete) null else "Gmail asked TriMail to slow down — checked ${fetched.values.size + refreshed.values.size} of ${plan.downloadIds.size + plan.labelRefreshIds.size} messages, finishing on the next sync",
         )
     }
 
-    private suspend fun listIds(token: String, label: String, max: Int): List<String> {
-        val resp = api.get(token, "/messages", listOf("labelIds" to label, "maxResults" to max.toString()))
-        return resp.arr("messages").mapNotNull { it.jsonObject.str("id") }
-    }
-
-    /**
-     * Downloads messages newest-first; if Gmail still says "slow down" after retries, stops and returns
-     * what it has (complete = false) instead of throwing everything away.
-     */
-    private suspend fun fetchSome(token: String, account: AccountEntity, ids: List<String>): Pair<List<RawMail>, Boolean> {
-        val out = ArrayList<RawMail>()
-        for (chunk in ids.sortedByDescending { it.toBigIntegerOrNull(16) ?: java.math.BigInteger.ZERO }.chunked(20)) {
-            try {
-                out += fetchAll(token, account, chunk)
-            } catch (e: GmailHttpException) {
-                if (e.isRateLimit) return out to false
-                throw e
-            }
+    private suspend fun getMessage(token: String, id: String, format: String, retryRateLimit: Boolean = true): JsonObject? {
+        val result = try {
+            api.get(token, "/messages/$id", listOf("format" to format), retryRateLimit)
+        } catch (e: GmailHttpException) {
+            if (e.code == 404) return null
+            throw e
         }
-        return out to true
+        if (result.str("id") != id) throw IOException("Gmail returned an unexpected message ID")
+        return result
     }
 
-    private suspend fun fetchAll(token: String, account: AccountEntity, ids: List<String>): List<RawMail> = coroutineScope {
-        ids.chunked(4).flatMap { chunk ->
-            chunk.map { id ->
-                async {
-                    try {
-                        parse(account, api.get(token, "/messages/$id", listOf("format" to "full")))
-                    } catch (e: GmailHttpException) {
-                        if (e.code == 404) null else throw e
-                    }
-                }
-            }.awaitAll().filterNotNull()
-        }
-    }
-
-    private fun decode(data: String?): ByteArray =
-        if (data.isNullOrEmpty()) ByteArray(0) else Base64.getUrlDecoder().decode(data.replace("=", ""))
+    private suspend fun fetchMessage(token: String, account: AccountEntity, id: String): RawMail? =
+        getMessage(token, id, "full")?.let { parse(token, account, it) }
 
     /** Gmail returns part bytes in the sender's charset; honour it so accents and £/€ don't turn into "Â£". */
     private fun charsetOf(part: JsonObject): java.nio.charset.Charset =
@@ -369,12 +357,12 @@ class GmailProvider @Inject constructor(
             part.arr("headers").map { it.jsonObject }.firstOrNull { it.str("name").equals("Content-Type", true) }?.str("value")
         )
 
-    private fun parse(account: AccountEntity, m: JsonObject): RawMail? {
-        val id = m.str("id") ?: return null
-        val labels = m.arr("labelIds").map { it.jsonPrimitive.content }
-        if ("DRAFT" in labels || "CHAT" in labels || "SPAM" in labels) return null
+    private suspend fun parse(token: String, account: AccountEntity, m: JsonObject): RawMail? {
+        val id = m.str("id") ?: throw IOException("Gmail returned a message without an ID")
+        val labels = m.labelSet()
+        val folder = gmailFolder(labels) ?: return null
         val threadId = m.str("threadId") ?: id
-        val payload = m.obj("payload") ?: JsonObject(emptyMap())
+        val payload = m.obj("payload") ?: throw IOException("Gmail returned no message payload")
         val headers = HashMap<String, String>()
         payload.arr("headers").forEach { h ->
             val ho = h.jsonObject
@@ -385,33 +373,26 @@ class GmailProvider @Inject constructor(
         var text: String? = null
         var html: String? = null
         var calendar: String? = null
-        val attachments = mutableListOf<RawAttachment>()
-        fun walk(part: JsonObject) {
+        val attachments = gmailAttachments(payload)
+        suspend fun partText(part: JsonObject): String? =
+            gmailPartBytes(part.obj("body")) { attId ->
+                api.get(token, "/messages/$id/attachments/$attId")
+            }?.let { String(it, charsetOf(part)) }
+
+        suspend fun walk(part: JsonObject) {
             val mime = part.str("mimeType").orEmpty().lowercase()
-            val body = part.obj("body")
             val filename = part.str("filename").orEmpty()
-            val attId = body?.str("attachmentId")
             when {
                 mime.startsWith("multipart/") -> part.arr("parts").forEach { walk(it.jsonObject) }
-                filename.isNotEmpty() && attId != null -> attachments += RawAttachment(
-                    filename, mime.ifBlank { "application/octet-stream" },
-                    body?.str("size")?.toLongOrNull() ?: 0L, attId,
-                )
-                mime == "text/plain" && text == null -> text = String(decode(body?.str("data")), charsetOf(part))
-                mime == "text/html" && html == null -> html = String(decode(body?.str("data")), charsetOf(part))
-                mime == "text/calendar" && calendar == null && body?.str("data") != null ->
-                    calendar = String(decode(body.str("data")), charsetOf(part))
+                mime == "text/calendar" && calendar == null -> calendar = partText(part)
+                filename.isNotEmpty() -> Unit // named text files are attachments, not the message body
+                mime == "text/plain" && text == null -> text = partText(part)
+                mime == "text/html" && html == null -> html = partText(part)
             }
         }
         walk(payload)
 
         val from = Addresses.parse(headers["from"]).firstOrNull() ?: Addresses.Addr("", "")
-        val folder = when {
-            "TRASH" in labels -> Folder.TRASH
-            "INBOX" in labels -> Folder.INBOX
-            "SENT" in labels -> Folder.SENT
-            else -> Folder.ARCHIVE
-        }
         val outgoing = "SENT" in labels || from.email.equals(account.email, ignoreCase = true)
         val bodyText = text ?: html?.let { HtmlText.toPlain(it) } ?: m.str("snippet").orEmpty()
         return RawMail(
@@ -442,42 +423,55 @@ class GmailProvider @Inject constructor(
                 headers.containsKey("list-id"),
             providerHint = labels.firstOrNull { it.startsWith("CATEGORY_") },
             calendar = calendar,
+            replyTo = headers["reply-to"],
         )
     }
 
+    private suspend fun modifyLabels(token: String, id: String, addLabels: List<String>, removeLabels: List<String>) {
+        api.post(token, "/messages/$id/modify", buildJsonObject {
+            putJsonArray("addLabelIds") { addLabels.forEach { label -> add(JsonPrimitive(label)) } }
+            putJsonArray("removeLabelIds") { removeLabels.forEach { label -> add(JsonPrimitive(label)) } }
+        })
+    }
+
     private suspend fun modify(account: AccountEntity, id: String, addLabels: List<String>, removeLabels: List<String>) {
-        withToken(account) { token ->
-            api.post(token, "/messages/$id/modify", buildJsonObject {
-                putJsonArray("addLabelIds") { addLabels.forEach { label -> add(JsonPrimitive(label)) } }
-                putJsonArray("removeLabelIds") { removeLabels.forEach { label -> add(JsonPrimitive(label)) } }
-            })
-        }
+        withToken(account) { token -> modifyLabels(token, id, addLabels, removeLabels) }
     }
 
     override suspend fun setRead(account: AccountEntity, msg: MessageEntity, read: Boolean) =
         if (read) modify(account, msg.remoteId, emptyList(), listOf("UNREAD"))
         else modify(account, msg.remoteId, listOf("UNREAD"), emptyList())
 
-    override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? {
-        modify(account, msg.remoteId, emptyList(), listOf("INBOX"))
+    private suspend fun moveFromCurrentFolder(account: AccountEntity, msg: MessageEntity, target: Folder): String? {
+        withToken(account) { token ->
+            // The local folder is optimistic and may reflect an earlier failed intent.
+            val current = getMessage(token, msg.remoteId, "minimal")
+                ?: throw IOException("Gmail message no longer exists")
+            applyGmailFolderIntent(
+                current.labelSet(), target,
+                untrash = { api.post(token, "/messages/${msg.remoteId}/untrash"); Unit },
+                modify = { add, remove -> modifyLabels(token, msg.remoteId, add, remove) },
+            )
+        }
         return null
     }
 
-    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
-        // Same as Gmail's "Report spam": also teaches Gmail's filter about this sender.
-        modify(account, msg.remoteId, listOf("SPAM"), listOf("INBOX"))
-        return null
-    }
+    override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.ARCHIVE)
 
-    override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? {
-        modify(account, msg.remoteId, listOf("INBOX"), listOf("SPAM"))
-        return null
-    }
+    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.SPAM)
+
+    override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.INBOX)
 
     override suspend fun trash(account: AccountEntity, msg: MessageEntity): String? {
         withToken(account) { token -> api.post(token, "/messages/${msg.remoteId}/trash") }
         return null
     }
+
+    override suspend fun restore(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.INBOX)
 
     override suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail {
         val built = MimeComposer.build(Session.getInstance(Properties()), account.email, account.displayName, draft, original)
@@ -488,17 +482,30 @@ class GmailProvider @Inject constructor(
             api.post(token, "/messages/send", buildJsonObject {
                 put("raw", encoded)
                 threadId?.let { put("threadId", it) }
-            })
+            }, sendOnce = true)
         }
         val id = resp.str("id") ?: error("Gmail send returned no id")
         val tid = resp.str("threadId") ?: id
+        // The send is already accepted. Only the server payload can provide real IDs for
+        // attachments. This lookup is optional and must never turn a successful send into an
+        // ordinary send failure; the next history sync re-fetches messagesAdded even if cached.
+        val sentAttachments = if (draft.attachments.isEmpty()) emptyList() else try {
+            withToken(account) { token ->
+                getMessage(token, id, "full", retryRateLimit = false)?.obj("payload")?.let(::gmailAttachments)
+                    ?: emptyList()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         return RawMail(
             key = Keys.gmailMessage(account.id, id), accountId = account.id, remoteId = id,
             remoteThreadId = tid, threadKey = Keys.gmailThread(account.id, tid), folder = Folder.SENT,
             fromName = account.displayName, fromEmail = account.email, to = draft.to, cc = draft.cc,
             subject = draft.subject, bodyText = draft.bodyText, bodyHtml = draft.bodyHtml,
             dateMillis = System.currentTimeMillis(), isRead = true, isStarred = false, isOutgoing = true,
-            attachments = emptyList(), listUnsubscribe = null, listUnsubscribePost = null,
+            attachments = sentAttachments, listUnsubscribe = null, listUnsubscribePost = null,
             messageId = built.messageId, inReplyTo = built.inReplyTo, references = built.references,
             isBulk = false, providerHint = null,
         )
@@ -506,8 +513,34 @@ class GmailProvider @Inject constructor(
 
     override suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray =
         withToken(account) { token ->
-            val resp = api.get(token, "/messages/${msg.remoteId}/attachments/${att.remotePartId}")
-            decode(resp.str("data"))
+            val inlineId = gmailInlinePartId(att.remotePartId)
+            val body = if (inlineId != null) {
+                val payload = getMessage(token, msg.remoteId, "full")?.obj("payload")
+                    ?: throw IOException("Gmail message no longer exists")
+                val part = findGmailPart(payload, inlineId)
+                    ?: throw IOException("Gmail attachment part no longer exists")
+                part.obj("body")
+            } else api.get(token, "/messages/${msg.remoteId}/attachments/${att.remotePartId}")
+            gmailPartBytes(body) { id -> api.get(token, "/messages/${msg.remoteId}/attachments/$id") }
+                ?: throw IOException("Gmail returned no attachment content")
+        }
+
+    override suspend fun canClean(account: AccountEntity, msg: MessageEntity, requireRead: Boolean): Boolean =
+        withToken(account) { token ->
+            val labels = getMessage(token, msg.remoteId, "minimal")?.labelSet() ?: return@withToken false
+            gmailCleanupAllowed(labels, requireRead)
+        }
+
+    override suspend fun cleanOne(account: AccountEntity, msg: MessageEntity, trash: Boolean, requireRead: Boolean): String? =
+        withToken(account) { token ->
+            val labels = getMessage(token, msg.remoteId, "minimal")?.labelSet()
+                ?: throw CleanupProtectedException()
+            if (!gmailCleanupAllowed(labels, requireRead)) throw CleanupProtectedException()
+            // Cleanup is not an explicit folder move. Never untrash or remove SPAM, even if
+            // another client moves the message between the eligibility check and this request.
+            if (trash) api.post(token, "/messages/${msg.remoteId}/trash")
+            else modifyLabels(token, msg.remoteId, emptyList(), listOf("INBOX"))
+            null
         }
 
     override suspend fun cleanMany(account: AccountEntity, msgs: List<MessageEntity>, trash: Boolean): Map<String, String?> {

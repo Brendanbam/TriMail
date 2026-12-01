@@ -124,6 +124,13 @@ Debug builds use the package `com.trimail.app.debug` — add a second Android OA
 
 - Gmail push needs a Pub/Sub backend, so Gmail syncs every 15 minutes (or on pull-to-refresh). Yahoo can be near-instant with **Settings → Yahoo push (IMAP IDLE)**; Android 15 caps that kind of background service at about 6 hours a day, after which the 15-minute sync takes over.
 - First sync pulls the latest ~120 inbox and ~60 sent messages per account; after that it's incremental, and older inbox mail (up to ~1,500 per account) is downloaded 100 at a time in the background so offline search covers more history.
-- Archive / delete / read changes that fail (no signal, rate limits) are queued and retried automatically on the next sync.
+- Archive / delete / read changes are recorded durably before contacting the provider. Pending actions remain visible; repeated failures pause for explicit retry. Auto-Clean verifies server protection flags and records confirmed moves in its cleanup history.
 - Categorisation, tracking-number and bill extraction run entirely on the device. Use **Move / recategorize** on a message to correct a bucket — your choice sticks.
 - Snooze and categories are local to TriMail; archive, delete, and read state sync back to Gmail/Yahoo.
+
+### Reliability upgrade notes
+
+- Saved drafts and their attachment copies remain on this device; open the composer and tap Drafts to recover or discard them. Sending snapshots the entire draft; uncertain delivery is not blindly retried.
+- Search covers downloaded mail, not all server history. Waiting On and Needs Reply retain eligible cached conversations until answered or dismissed. Automated-message classification is heuristic.
+- Yahoo move operations require supported safe IMAP capabilities and verified message identity; legacy identities may need a sync before an action can proceed. Yahoo OAuth depends on the provider approving mailbox access.
+- Cleanup history confirms server moves, supports restoring mail still in Archive/Trash, and refuses unsafe or ambiguous operations.

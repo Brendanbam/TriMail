@@ -84,6 +84,7 @@ import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.Attachment
 import com.trimail.domain.model.Category
 import com.trimail.domain.model.EmailMessage
+import com.trimail.domain.model.Folder
 import com.trimail.domain.model.MailAccount
 import com.trimail.domain.model.MoveTarget
 import com.trimail.domain.model.UnsubscribeOutcome
@@ -95,8 +96,9 @@ import com.trimail.ui.components.CategoryChip
 import com.trimail.ui.components.DeckCard
 import com.trimail.ui.components.DeckIconButton
 import com.trimail.ui.components.HtmlMessageView
-import com.trimail.ui.components.ImagePolicy
 import com.trimail.domain.classify.EmailSafety
+import com.trimail.domain.classify.ImagePolicy
+import com.trimail.domain.classify.UnsubscribeParser
 import com.trimail.domain.model.ImageMode
 import androidx.compose.material.icons.filled.Warning
 import com.trimail.ui.components.LabelChip
@@ -181,6 +183,12 @@ class ThreadViewModel @Inject constructor(
     }
 
     fun archive() = act("Archived", true) { repo.archive(it) }
+    fun restore() = act("Restored to inbox", true) { repo.restore(it) }
+    fun resumeFollowUp(msgKey: String) = viewModelScope.launch {
+        runCatching { repo.restoreFollowUp(msgKey) }
+            .onSuccess { _events.tryEmit(ThreadEvent.Message("Follow-up resumed")) }
+            .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Couldn't resume follow-up")) }
+    }
     fun reportSpam() = act("Reported as spam", true) { repo.reportSpam(it) }
     fun notSpam() = act("Moved to inbox — not spam", true) { repo.notSpam(it) }
     fun rsvp(msgKey: String, answer: CalendarInvite.Companion.Rsvp) = viewModelScope.launch {
@@ -298,7 +306,9 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                 onMove = { showMove = true },
                 onSpam = vm::reportSpam,
                 onBlock = vm::blockSender,
-                inSpam = head?.folder == com.trimail.domain.model.Folder.SPAM,
+                inSpam = head?.folder == Folder.SPAM,
+                canRestore = head?.folder in setOf(Folder.ARCHIVE, Folder.TRASH),
+                onRestore = vm::restore,
                 onNotSpam = vm::notSpam,
                 onPrint = { printThread(ctx, head?.subject.orEmpty(), thread) },
             )
@@ -343,7 +353,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
         }
         // No one-tap unsubscribe on scams: it would only confirm the address is live.
         val unsub = thread.lastOrNull {
-            it.listUnsubscribe != null && !it.isOutgoing &&
+            !it.isOutgoing && UnsubscribeParser.parse(it.listUnsubscribe, it.listUnsubscribePost) != null &&
                 EmailSafety.suspiciousReason(it.fromName, it.fromEmail, it.subject, it.bodyText, it.bodyHtml, true) == null
         }
 
@@ -359,7 +369,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         AccountBadge(account)
                         CategoryChip(head.category)
-                        if (head.needsReply) StatusPill("Needs reply", Color(0xFFF59E0B))
+                        if (head.needsReply && !head.followUpDismissed) StatusPill("Needs reply", Color(0xFFF59E0B))
                         head.labels.forEach { LabelChip(it) }
                         StatusPill("${thread.size} message${if (thread.size == 1) "" else "s"}", deck.textMuted)
                     }
@@ -460,6 +470,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                     attachments = attachments[m.key].orEmpty(),
                     onShowImages = { vm.allowImages(m.key) },
                     onAttachment = vm::openAttachment,
+                    onResumeFollowUp = { vm.resumeFollowUp(m.key) },
                 )
             }
         }
@@ -480,6 +491,8 @@ private fun ThreadActionBar(
     onSpam: () -> Unit,
     onBlock: () -> Unit,
     inSpam: Boolean,
+    canRestore: Boolean,
+    onRestore: () -> Unit,
     onNotSpam: () -> Unit,
     onPrint: () -> Unit,
 ) {
@@ -517,6 +530,11 @@ private fun ThreadActionBar(
                     text = { Text("Print / save as PDF") },
                     leadingIcon = { Icon(Icons.Default.Print, null) },
                     onClick = { menu = false; onPrint() },
+                )
+                if (canRestore) DropdownMenuItem(
+                    text = { Text("Restore to inbox") },
+                    leadingIcon = { Icon(Icons.Default.Inbox, null) },
+                    onClick = { menu = false; onRestore() },
                 )
                 if (inSpam) DropdownMenuItem(
                     text = { Text("Not spam") },
@@ -566,8 +584,10 @@ private fun MessageCard(
     attachments: List<Attachment>,
     onShowImages: () -> Unit,
     onAttachment: (Attachment) -> Unit,
+    onResumeFollowUp: () -> Unit,
 ) {
     var expanded by remember(m.key) { mutableStateOf(initiallyExpanded) }
+    var showMessageMenu by remember(m.key) { mutableStateOf(false) }
     val deck = Deck.colors
     val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
     Column(
@@ -601,21 +621,29 @@ private fun MessageCard(
             }
             Spacer(Modifier.width(8.dp))
             Text(fullTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = deck.textMuted)
+            if (m.followUpDismissed) Box {
+                DeckIconButton(Icons.Default.MoreVert, "Message actions", { showMessageMenu = true })
+                DropdownMenu(expanded = showMessageMenu, onDismissRequest = { showMessageMenu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Resume follow-up") },
+                        onClick = { showMessageMenu = false; onResumeFollowUp() },
+                    )
+                }
+            }
         }
         if (!expanded) return@Column
 
         Spacer(Modifier.height(10.dp))
         val html = m.bodyHtml
         // Only judge mail other people sent us.
-        val suspicious = remember(m.key) {
+        val suspicious = remember(m) {
             if (m.isOutgoing) null
-            else EmailSafety.suspiciousReason(m.fromName, m.fromEmail, m.subject, m.bodyText, m.bodyHtml, m.listUnsubscribe != null)
+            else EmailSafety.suspiciousReason(
+                m.fromName, m.fromEmail, m.subject, m.bodyText, m.bodyHtml,
+                UnsubscribeParser.parse(m.listUnsubscribe, m.listUnsubscribePost) != null,
+            )
         }
-        val policy = when {
-            imagesAllowed || imageMode == ImageMode.ALWAYS -> ImagePolicy.ALLOW_ALL
-            imageMode == ImageMode.BLOCK || suspicious != null -> ImagePolicy.BLOCK_ALL
-            else -> ImagePolicy.BLOCK_TRACKERS
-        }
+        val policy = EmailSafety.imagePolicy(imageMode, suspicious != null, imagesAllowed)
         if (suspicious != null) {
             DeckCard(tint = Color(0xFFF43F5E), contentPadding = 12.dp, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -624,10 +652,13 @@ private fun MessageCard(
                     Text("This email looks suspicious", fontWeight = FontWeight.Bold, color = Color(0xFFF43F5E))
                 }
                 Text(
-                    "$suspicious. Images are blocked. Don't click links or enter passwords unless you're sure it's real.",
+                    "$suspicious. " +
+                        (if (policy == ImagePolicy.BLOCK_ALL) "Remote images are blocked. "
+                        else "Remote images are allowed for this message. ") +
+                        "Don't click links or enter passwords unless you're sure it's real.",
                     style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp),
                 )
-                if (html != null && policy == ImagePolicy.BLOCK_ALL && HtmlText.hasRemoteImages(html)) {
+                if (html != null && policy == ImagePolicy.BLOCK_ALL) {
                     PillButton("Show images anyway", onShowImages, icon = Icons.Default.Image, color = deck.textMuted, modifier = Modifier.padding(top = 8.dp))
                 }
             }
@@ -637,7 +668,7 @@ private fun MessageCard(
                 PillButton("Remote images blocked · Show", onShowImages, icon = Icons.Default.Image, color = deck.textMuted, modifier = Modifier.padding(bottom = 8.dp))
             }
             if (policy == ImagePolicy.BLOCK_TRACKERS) {
-                val trackers = remember(m.key) { EmailSafety.stripTrackers(html).second }
+                val trackers = remember(html) { EmailSafety.stripTrackers(html).second }
                 if (trackers > 0) {
                     Text(
                         "🛡 Blocked $trackers tracking pixel${if (trackers == 1) "" else "s"}",
@@ -717,23 +748,28 @@ private fun addToCalendar(ctx: android.content.Context, i: CalendarInvite) {
 
 // ---------------------------------------------------------------- print / PDF
 
-/** Lays the conversation out as a clean page and opens Android's print dialog (which has "Save as PDF"). */
+/** Lays out an offline copy of the conversation, then opens Android's print / Save as PDF dialog. */
 private fun printThread(ctx: android.content.Context, subject: String, thread: List<com.trimail.domain.model.EmailMessage>) {
     if (thread.isEmpty()) return
     val esc = com.trimail.domain.util.HtmlText::escape
     val body = thread.joinToString("<hr style=\"border:none;border-top:1px solid #ccc;margin:24px 0\">") { m ->
-        val content = m.bodyHtml?.let { com.trimail.domain.classify.EmailSafety.stripTrackers(it).first }
+        val content = m.bodyHtml
             ?: "<pre style=\"white-space:pre-wrap;font-family:inherit\">${esc(m.bodyText)}</pre>"
         "<div style=\"font-size:12px;color:#555;margin-bottom:12px\"><b>${esc(m.displayFrom)}</b> &lt;${esc(m.fromEmail)}&gt;<br>" +
             "${esc(fullTime(m.dateMillis))}<br>To: ${esc(m.to.joinToString())}</div>$content"
     }
     val html = """<!doctype html><html><head><meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
         <style>body{font-family:sans-serif;color:#111;margin:24px} img{max-width:100%!important;height:auto!important} table{max-width:100%!important}</style>
         </head><body><h2 style="margin-top:0">${esc(subject.ifBlank { "(no subject)" })}</h2>$body</body></html>"""
     val web = android.webkit.WebView(ctx)
     web.settings.javaScriptEnabled = false
     web.settings.allowFileAccess = false
+    web.settings.allowContentAccess = false
+    web.settings.domStorageEnabled = false
+    // Printing must not contact senders, even when Always show / Show images was selected.
+    web.settings.blockNetworkLoads = true
+    web.settings.blockNetworkImage = true
     web.webViewClient = object : android.webkit.WebViewClient() {
         override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest) = true
         override fun onPageFinished(view: android.webkit.WebView, url: String?) {

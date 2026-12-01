@@ -46,6 +46,7 @@ data class RawMail(
     val providerHint: String?,
     /** text/calendar part (meeting invite), if any. */
     val calendar: String? = null,
+    val replyTo: String? = null,
 )
 
 data class RawAttachment(val filename: String, val mimeType: String, val size: Long, val remotePartId: String)
@@ -68,13 +69,21 @@ data class SyncResult(
     val folderMoves: Map<String, FolderMove> = emptyMap(),
     /** Set when the server cut the sync short; what was downloaded is kept and the rest follows next sync. */
     val incomplete: String? = null,
+    val starStates: Map<String, Boolean> = emptyMap(),
+    val yahooInboxWindowMinUid: Long? = null,
 )
 
-enum class FolderMove { TO_INBOX, ARCHIVE_IF_INBOX, TO_TRASH, TO_SPAM }
+class CleanupProtectedException : Exception("Message no longer eligible for cleanup")
+
+enum class FolderMove { TO_INBOX, ARCHIVE_IF_INBOX, TO_TRASH, TO_SPAM, TO_SENT, TO_ARCHIVE }
 
 /** Answers "which of these remote ids do we already have?" so providers skip re-downloading them. */
 fun interface KnownIds {
     suspend fun of(remoteIds: List<String>): Set<String>
+    suspend fun all(): List<String> = emptyList()
+    suspend fun messageKeys(keys: List<String>): Set<String> = emptySet()
+    suspend fun remoteIdsForKeys(keys: List<String>): Map<String, String> = emptyMap()
+    suspend fun keysForRemoteIds(ids: List<String>): Map<String, String> = emptyMap()
 }
 
 interface MailProvider {
@@ -87,6 +96,7 @@ interface MailProvider {
     suspend fun spam(account: AccountEntity, msg: MessageEntity): String?
     /** Moves a message back from spam to the inbox. Returns a new remote id if one was assigned. */
     suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String?
+    suspend fun restore(account: AccountEntity, msg: MessageEntity): String? = error("Restore is not supported by this provider")
     /** Sends and returns the sent message so it can be stored locally (for threading + Waiting On). */
     suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail
     suspend fun downloadAttachment(account: AccountEntity, msg: MessageEntity, att: AttachmentEntity): ByteArray
@@ -95,7 +105,14 @@ interface MailProvider {
      * Downloads one batch of older inbox mail (runs in the background, never on pull-to-refresh).
      * Returns null when there is nothing left to do.
      */
-    suspend fun backfill(account: AccountEntity): SyncResult? = null
+    suspend fun backfill(account: AccountEntity, known: KnownIds = KnownIds { emptySet() }): SyncResult? = null
+
+    /** Verify current server protection flags immediately before automatic cleanup. */
+    suspend fun canClean(account: AccountEntity, msg: MessageEntity, requireRead: Boolean): Boolean = false
+    suspend fun cleanOne(account: AccountEntity, msg: MessageEntity, trash: Boolean, requireRead: Boolean): String? {
+        if (!canClean(account, msg, requireRead)) throw CleanupProtectedException()
+        return if (trash) trash(account, msg) else archive(account, msg)
+    }
 
     /**
      * Archives (or trashes) many messages in one go. Returns msgKey -> new remote id

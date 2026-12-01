@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -78,6 +80,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -103,6 +106,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.Category
 import com.trimail.domain.model.EmailMessage
+import com.trimail.domain.model.Folder
 import com.trimail.domain.model.MailAccount
 import com.trimail.domain.model.Mailbox
 import com.trimail.ui.components.BrandBadge
@@ -146,7 +150,7 @@ private fun Mailbox.icon(): ImageVector = when (this) {
 /** Everything a message card needs from the screen, bundled so the stream/bucket layouts stay small. */
 private class RowEnv(
     val vm: MailboxViewModel,
-    val box: Mailbox,
+    val box: Mailbox?,
     val settings: AppSettings,
     val accounts: Map<String, MailAccount>,
     val selectedKey: String?,
@@ -162,7 +166,7 @@ fun MailboxScreen(
     onNavigate: (String) -> Unit,
     vm: MailboxViewModel = hiltViewModel(),
 ) {
-    val messages by vm.messages.collectAsState()
+    val results by vm.results.collectAsState()
     val accounts by vm.accounts.collectAsState()
     val settings by vm.settings.collectAsState()
     val unread by vm.unread.collectAsState()
@@ -172,6 +176,9 @@ fun MailboxScreen(
     val accountFilter by vm.accountFilter.collectAsState()
     val query by vm.query.collectAsState()
     val refreshing by vm.refreshing.collectAsState()
+    val pendingActions by vm.pendingActions.collectAsState()
+    val failedActions by vm.failedActions.collectAsState()
+    val retrying by vm.retrying.collectAsState()
     val prompt by vm.prompt.collectAsState()
     val selectedKey by vm.selectedKey.collectAsState()
     val selection by vm.selection.collectAsState()
@@ -182,6 +189,12 @@ fun MailboxScreen(
     val ctx = LocalContext.current
     val dark = Deck.colors.isDark
     val accountMap = accounts.associateBy { it.id }
+    val searching = query.isNotBlank()
+    val smartFolder = box == Mailbox.WAITING_ON || box == Mailbox.NEEDS_REPLY
+    val resultsMatch = results.mailbox == box && results.account == accountFilter && results.text == query
+    val loading = !resultsMatch || results.loading
+    val messages = if (loading) emptyList() else results.messages
+    val accountLabel = accountFilter?.let { accountMap[it]?.label }
 
     LaunchedEffect(vm) {
         vm.events.collect { msg ->
@@ -191,7 +204,12 @@ fun MailboxScreen(
         }
     }
     // Streams already split by account, so a stale account filter would hide whole columns.
-    LaunchedEffect(mode) { if (mode == DeckMode.STREAMS) vm.accountFilter.value = null }
+    LaunchedEffect(mode, smartFolder, searching) {
+        if (mode == DeckMode.STREAMS && !smartFolder && !searching) vm.filterAccount(null)
+    }
+    LaunchedEffect(accounts, accountFilter) {
+        if (accountFilter != null && accounts.none { it.id == accountFilter }) vm.filterAccount(null)
+    }
 
     when (val p = prompt) {
         is PendingPrompt.Snooze -> SnoozeDialog(onDismiss = { vm.prompt.value = null }) { vm.snooze(p.key, it) }
@@ -199,27 +217,28 @@ fun MailboxScreen(
         null -> Unit
     }
 
-    val env = RowEnv(vm, box, settings, accountMap, selectedKey, onCompose, selection) { vm.selectedKey.value = it }
+    val env = RowEnv(vm, if (searching) null else box, settings, accountMap, selectedKey, onCompose, selection) { vm.selectedKey.value = it }
 
     Scaffold(
         containerColor = Deck.colors.background,
         topBar = {
             if (selection.isNotEmpty()) SelectionBar(
                 count = selection.size,
-                inSpam = box == Mailbox.SPAM,
+                inSpam = !searching && box == Mailbox.SPAM,
+                canRestore = !searching && (box == Mailbox.TRASH || box == Mailbox.ARCHIVE),
                 onClose = vm::clearSelection,
                 onSelectAll = { vm.selectAll(messages.map { it.key }) },
                 onAction = vm::bulk,
             ) else CommandBar(
                 query = query,
-                onQuery = { vm.query.value = it },
+                onQuery = vm::setQuery,
                 refreshing = refreshing,
                 onSync = { vm.refresh() },
                 dark = dark,
                 onToggleTheme = { vm.setTheme(!dark) },
                 onResetTheme = { vm.followSystemTheme(); scope.launch { snackbar.showSnackbar("Theme now follows your phone") } },
                 needsReauth = accounts.any { it.needsReauth },
-                onSelectBox = { vm.box.value = it },
+                onSelectBox = vm::selectMailbox,
                 onNavigate = onNavigate,
             )
         },
@@ -229,18 +248,57 @@ fun MailboxScreen(
             val wide = maxWidth >= 720.dp
             val compact = maxWidth < 600.dp
             Column(Modifier.fillMaxSize()) {
-                TriageRadar(box, counts, unread.values.sum()) { vm.box.value = it }
+                TriageRadar(box, counts, unread.values.sum(), !searching, vm::selectMailbox)
+                if (accounts.isNotEmpty()) {
+                    MailboxSyncBanner(accounts, refreshing, pendingActions, failedActions, retrying, vm::retryFailed, vm::discardFailed) {
+                        onNavigate("accounts")
+                    }
+                }
+                if (accounts.isNotEmpty() && (searching || smartFolder)) {
+                    AccountFilterRow(accounts, accountFilter, vm::filterAccount)
+                    if (accountFilter != null) Text(
+                        "Radar counts include all accounts",
+                        style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+                if (!searching && !smartFolder && box !in setOf(Mailbox.SNOOZED, Mailbox.PINNED) && messages.size >= 500) {
+                    Text(
+                        "Showing up to 500 cached conversations; more may exist.",
+                        style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                    )
+                }
                 PullToRefreshBox(isRefreshing = refreshing, onRefresh = { vm.refresh() }, modifier = Modifier.fillMaxSize()) {
                     when {
                         accounts.isEmpty() -> EmptyState("No accounts yet", "Add your Gmail and Yahoo accounts to light up the deck.") {
                             PillButton("Add accounts", { onNavigate("accounts") }, icon = Icons.Default.ManageAccounts, filled = true)
                         }
-                        query.isNotBlank() -> MessageList(
-                            messages, env, header = "${messages.size} result${if (messages.size == 1) "" else "s"} for “$query”",
-                            emptyTitle = "No results for “$query”",
+                        loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(Modifier.size(28.dp))
+                        }
+                        results.error -> EmptyState(
+                            if (searching) "Search unavailable" else "Could not load mail",
+                            if (searching) "Try another search. Only downloaded mail can be searched offline." else "Try syncing or switching mailboxes.",
+                        ) {
+                            PillButton("Try again", vm::retryLoad)
+                        }
+                        searching -> MessageList(
+                            messages, env,
+                            header = cachedSearchSummary(query, accountLabel, messages.size),
+                            emptyTitle = "No cached matches for “$query”",
+                            description = "Search covers downloaded subjects, senders, bodies and attachment names (except spam). Older inbox mail is downloaded gradually.",
+                        )
+                        smartFolder -> MessageList(
+                            messages, env,
+                            header = "${messages.size} conversation${if (messages.size == 1) "" else "s"} · ${box.title} · ${accountLabel ?: "All accounts"}",
+                            emptyTitle = if (box == Mailbox.WAITING_ON) "Nothing waiting on a reply" else "No reply requests",
+                            description = if (box == Mailbox.WAITING_ON)
+                                "Sent conversations with no detected human reply after ${settings.waitingOnDays} days. They stay eligible until answered or marked Done; only downloaded mail is checked."
+                            else "Likely incoming asks that have not been answered or dismissed. Based on downloaded conversations.",
                         )
                         mode == DeckMode.STREAMS -> TriStream(accounts, messages, unread, env, wide)
-                        else -> Buckets(accounts, messages, accountFilter, env, wide) { vm.accountFilter.value = it }
+                        else -> Buckets(accounts, messages, accountFilter, env, wide, vm::filterAccount)
                     }
                 }
             }
@@ -251,8 +309,8 @@ fun MailboxScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp)
                     .widthIn(max = 560.dp),
             ) {
-                DockItem(Icons.Default.ViewColumn, "Tri-Stream", mode == DeckMode.STREAMS) { vm.mode.value = DeckMode.STREAMS }
-                DockItem(Icons.Default.GridView, "Buckets", mode == DeckMode.BUCKETS) { vm.mode.value = DeckMode.BUCKETS }
+                DockItem(Icons.Default.ViewColumn, "Tri-Stream", !searching && !smartFolder && mode == DeckMode.STREAMS) { vm.selectDeck(DeckMode.STREAMS) }
+                DockItem(Icons.Default.GridView, "Buckets", !searching && !smartFolder && mode == DeckMode.BUCKETS) { vm.selectDeck(DeckMode.BUCKETS) }
                 DockItem(Icons.Default.LocalShipping, if (compact) "Packages" else "Packages & Bills", false) { onNavigate("tracker") }
                 DockItem(Icons.Default.CleaningServices, "Auto-Clean", false) { onNavigate("clean") }
                 GradientPill(if (compact) null else "Compose", Icons.Default.Edit, { onCompose("NEW", null, null, null) })
@@ -263,12 +321,74 @@ fun MailboxScreen(
     }
 }
 
+@Composable
+private fun MailboxSyncBanner(
+    accounts: List<MailAccount>,
+    refreshing: Boolean,
+    pending: Int,
+    failed: Int,
+    retrying: Boolean,
+    onRetry: () -> Unit,
+    onDiscard: () -> Unit,
+    onAccounts: () -> Unit,
+) {
+    val status = mailboxSyncStatus(accounts, refreshing, pending, failed, ::relativeTime)
+    val needsAttention = accounts.any { it.needsReauth || it.lastError != null }
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val canManagePaused = status.canRetry && !retrying
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                status.text,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (status.warning) MaterialTheme.colorScheme.error else Deck.colors.textMuted,
+                modifier = Modifier.weight(1f),
+            )
+            if (needsAttention && failed == 0) {
+                PillButton("Accounts", onAccounts, color = MaterialTheme.colorScheme.error)
+            }
+        }
+        if (failed > 0) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                PillButton("Retry paused", onRetry, color = MaterialTheme.colorScheme.error, enabled = canManagePaused)
+                PillButton("Discard paused changes", { confirmDiscard = true }, color = MaterialTheme.colorScheme.error, enabled = canManagePaused)
+            }
+        }
+    }
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Discard paused changes?") },
+            text = {
+                Text("This cancels all paused local actions, not the emails themselves. It does not delete remote email or undo changes already applied on the server. Your mailbox will refresh to show server state.")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = canManagePaused,
+                    onClick = { confirmDiscard = false; onDiscard() },
+                ) { Text("Discard paused changes", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscard = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
 // ---------------------------------------------------------------- multi-select
 
 @Composable
 private fun SelectionBar(
     count: Int,
     inSpam: Boolean,
+    canRestore: Boolean,
     onClose: () -> Unit,
     onSelectAll: () -> Unit,
     onAction: (MailboxViewModel.Bulk) -> Unit,
@@ -293,6 +413,7 @@ private fun SelectionBar(
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Select all") }, leadingIcon = { Icon(Icons.Default.SelectAll, null) }, onClick = { menu = false; onSelectAll() })
                 DropdownMenuItem(text = { Text("Mark unread") }, leadingIcon = { Icon(Icons.Default.MarkEmailUnread, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.UNREAD) })
+                if (canRestore) DropdownMenuItem(text = { Text("Restore to inbox") }, leadingIcon = { Icon(Icons.Default.Inbox, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.RESTORE) })
                 if (inSpam) DropdownMenuItem(text = { Text("Not spam") }, leadingIcon = { Icon(Icons.Default.Inbox, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.NOT_SPAM) })
                 else DropdownMenuItem(text = { Text("Report spam") }, leadingIcon = { Icon(Icons.Default.Report, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.SPAM) })
             }
@@ -341,7 +462,7 @@ private fun CommandBar(
             Spacer(Modifier.width(8.dp))
             Box(Modifier.weight(1f)) {
                 if (query.isEmpty()) {
-                    Text("Search all 3 inboxes", color = deck.textMuted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                    Text("Search cached mail", color = deck.textMuted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                 }
                 BasicTextField(
                     value = query,
@@ -396,14 +517,14 @@ private fun CommandBar(
 }
 
 @Composable
-private fun TriageRadar(box: Mailbox, counts: Map<Mailbox, Int>, unreadTotal: Int, onSelect: (Mailbox) -> Unit) {
+private fun TriageRadar(box: Mailbox, counts: Map<Mailbox, Int>, unreadTotal: Int, highlight: Boolean, onSelect: (Mailbox) -> Unit) {
     val chips = radar + if (radar.none { it.box == box }) listOf(RadarItem(box, box.title, box.icon(), Color(0xFF64748B))) else emptyList()
     LazyRow(
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items(chips, key = { it.box.name }) { item ->
-            val selected = item.box == box
+            val selected = highlight && item.box == box
             val count = when (item.box) {
                 Mailbox.INBOX -> unreadTotal
                 else -> counts[item.box] ?: 0
@@ -548,7 +669,7 @@ private fun AllStream(messages: List<EmailMessage>, accountCount: Int, unread: I
     ) {
         item(key = "all_sub") {
             Text(
-                "All $accountCount accounts · ${messages.size} conversations · $unread unread",
+                "All $accountCount accounts · ${messages.size} conversations · $unread inbox unread",
                 style = MaterialTheme.typography.labelSmall, color = deck.textMuted,
                 modifier = Modifier.padding(start = 4.dp, top = 4.dp),
             )
@@ -591,14 +712,14 @@ private fun StreamColumn(
                             Text(account.label, fontWeight = FontWeight.Bold, color = c)
                             Text(account.email, style = MaterialTheme.typography.labelSmall, color = deck.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Text("${list.size} · $unread new", style = MaterialTheme.typography.labelMedium, color = deck.textMuted)
+                        Text("${list.size} · $unread inbox unread", style = MaterialTheme.typography.labelMedium, color = deck.textMuted)
                     }
                 }
             }
         } else {
             item(key = "sub_${account.id}") {
                 Text(
-                    "${account.email} · ${list.size} conversations · $unread unread",
+                    "${account.email} · ${list.size} conversations · $unread inbox unread",
                     style = MaterialTheme.typography.labelSmall, color = deck.textMuted,
                     modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                 )
@@ -747,9 +868,9 @@ private fun BucketPanel(c: Category, list: List<EmailMessage>, env: RowEnv, modi
 // ---------------------------------------------------------------- shared list pieces
 
 @Composable
-private fun MessageList(messages: List<EmailMessage>, env: RowEnv, header: String, emptyTitle: String) {
+private fun MessageList(messages: List<EmailMessage>, env: RowEnv, header: String, emptyTitle: String, description: String) {
     if (messages.isEmpty()) {
-        EmptyState(emptyTitle, "Search covers subjects, senders, bodies and attachment names.") {}
+        EmptyState(emptyTitle, description) {}
         return
     }
     LazyColumn(
@@ -757,7 +878,12 @@ private fun MessageList(messages: List<EmailMessage>, env: RowEnv, header: Strin
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item(key = "hdr") { Text(header, style = MaterialTheme.typography.labelMedium, color = Deck.colors.textMuted, modifier = Modifier.padding(4.dp)) }
+        item(key = "hdr") {
+            Column(Modifier.padding(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(header, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Text(description, style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted)
+            }
+        }
         items(messages, key = { it.key }) { m -> DeckMessage(m, env) }
     }
 }
@@ -807,6 +933,24 @@ private fun Trailing(env: RowEnv, m: EmailMessage) {
             }
         }
         else -> Unit
+    }
+    if (env.box == null) {
+        Text(
+            "Folder: " + m.folder.name.lowercase().replaceFirstChar { it.uppercase() },
+            style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+    }
+    if ((env.box == Mailbox.TRASH || env.box == Mailbox.ARCHIVE || env.box == null) &&
+        m.folder in setOf(Folder.TRASH, Folder.ARCHIVE)) {
+        Row(Modifier.padding(top = 10.dp)) {
+            PillButton("Restore to inbox", { vm.restore(m.key) }, color = accent)
+        }
+    }
+    if (m.followUpDismissed && m.folder !in setOf(Folder.TRASH, Folder.SPAM)) {
+        Row(Modifier.padding(top = 10.dp)) {
+            PillButton("Resume follow-up", { vm.restoreFollowUp(m.key) }, color = accent)
+        }
     }
 }
 

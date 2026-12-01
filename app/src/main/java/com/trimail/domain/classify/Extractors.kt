@@ -4,6 +4,8 @@ import com.trimail.domain.model.PackageStatus
 import com.trimail.domain.model.TrackingInfo
 import com.trimail.domain.model.RuleMatch
 import com.trimail.domain.model.SenderRule
+import java.net.URI
+import java.net.URLDecoder
 
 /** Package tracking numbers + bill due dates / amounts. */
 object PackageBillExtractor {
@@ -111,23 +113,81 @@ data class UnsubscribeOptions(val mailto: String?, val mailtoSubject: String?, v
 
 /** Parses RFC 2369 List-Unsubscribe and RFC 8058 List-Unsubscribe-Post headers. */
 object UnsubscribeParser {
+    private val domainLabel = Regex("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+    private val localPart = Regex("[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*")
+    private val localSuffixes = setOf("localhost", "local", "internal", "home", "lan", "corp", "onion", "arpa")
+
+    private fun validDomain(host: String): Boolean {
+        val labels = host.split('.')
+        return host.length <= 253 && labels.size >= 2 && labels.all(domainLabel::matches) &&
+            labels.last().any { it.isLetter() } && labels.last().lowercase() !in localSuffixes
+    }
+
+    /**
+     * Accept only normal HTTPS website URLs, with no credentials, fragments, literal IPs,
+     * private-name suffixes or unusual ports. A network caller must additionally check
+     * resolved IP addresses and disable automatic redirects; this check does not resolve DNS.
+     */
+    fun isSafeHttpsUrl(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = uri.host ?: return false
+        return uri.scheme.equals("https", ignoreCase = true) && uri.rawUserInfo == null &&
+            uri.rawFragment == null && validDomain(host) &&
+            (uri.rawAuthority.equals(host, ignoreCase = true) ||
+                uri.rawAuthority.equals("$host:443", ignoreCase = true))
+    }
+
+    /** Don't recover partial URI strings from malformed or nested angle brackets. */
+    private fun entries(header: String): List<String> {
+        if ('<' !in header && '>' !in header) return listOf(header.trim())
+        val entries = mutableListOf<String>()
+        var start = 0
+        var depth = 0
+        var malformed = false
+        header.forEachIndexed { index, char ->
+            when (char) {
+                '<' -> {
+                    if (depth == 0) {
+                        start = index + 1
+                        malformed = false
+                    } else malformed = true
+                    depth++
+                }
+                '>' -> if (depth > 0) {
+                    depth--
+                    if (depth == 0 && !malformed) entries += header.substring(start, index).trim()
+                }
+            }
+        }
+        return entries
+    }
+
+    // Mailto is a URI, not an HTML form: an unescaped '+' is a literal plus.
+    private fun decode(value: String): String? = runCatching {
+        URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
+    }.getOrNull()?.takeUnless { it.any { c -> c.isISOControl() || c == '\uFFFD' } }
+
+    private fun parseMailto(raw: String): Pair<String, String?>? {
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("mailto", true) || uri.rawFragment != null) return null
+        val body = uri.rawSchemeSpecificPart ?: return null
+        val address = decode(body.substringBefore('?')) ?: return null
+        val local = address.substringBeforeLast('@', "")
+        val domain = address.substringAfterLast('@', "")
+        if (address.length > 254 || local.length > 64 || !localPart.matches(local) || !validDomain(domain)) return null
+        val rawSubject = body.substringAfter('?', "").split('&')
+            .firstOrNull { it.startsWith("subject=", true) }?.substringAfter('=')
+        val subject = rawSubject?.let { decode(it) ?: return null }
+        return address to subject
+    }
+
     fun parse(header: String?, postHeader: String?): UnsubscribeOptions? {
         if (header.isNullOrBlank()) return null
-        val entries = Regex("<([^>]+)>").findAll(header).map { it.groupValues[1].trim() }.toList()
-            .ifEmpty { header.split(",").map { it.trim() } }
-        val mailtoRaw = entries.firstOrNull { it.startsWith("mailto:", ignoreCase = true) }
-        val url = entries.firstOrNull { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
-        var address: String? = null
-        var subject: String? = null
-        if (mailtoRaw != null) {
-            val body = mailtoRaw.substring(7)
-            address = java.net.URLDecoder.decode(body.substringBefore('?'), "UTF-8")
-            subject = body.substringAfter('?', "").split('&')
-                .firstOrNull { it.startsWith("subject=", true) }
-                ?.substringAfter('=')?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-        }
-        if (address == null && url == null) return null
-        val oneClick = url != null && postHeader?.contains("One-Click", ignoreCase = true) == true
-        return UnsubscribeOptions(address, subject, url, oneClick)
+        val entries = entries(header)
+        val mailto = entries.firstNotNullOfOrNull(::parseMailto)
+        val url = entries.firstOrNull(::isSafeHttpsUrl)
+        if (mailto == null && url == null) return null
+        val oneClick = url != null && postHeader?.trim().equals("List-Unsubscribe=One-Click", ignoreCase = true)
+        return UnsubscribeOptions(mailto?.first, mailto?.second, url, oneClick)
     }
 }
