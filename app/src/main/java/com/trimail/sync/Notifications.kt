@@ -75,6 +75,16 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
+    /** Permission may be revoked between building and posting a notification. */
+    private fun post(id: Int, notification: android.app.Notification) {
+        if (!canPost()) return
+        try {
+            nm.notify(id, notification)
+        } catch (_: SecurityException) {
+            // Permission was revoked; email sync remains successful.
+        }
+    }
+
     /** The system can display this version without exposing account, sender, subject, or actions. */
     private fun publicVersion(channel: String, text: String) = NotificationCompat.Builder(context, channel)
         .setSmallIcon(R.drawable.ic_notification)
@@ -124,7 +134,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                         .addAction(replyAction(m.key, id, group))
                 }
                 val n = b.build()
-                runCatching { nm.notify(id, n) }
+                post(id, n)
             }
             val summary = NotificationCompat.Builder(context, CHANNEL_MAIL)
                 .setSmallIcon(R.drawable.ic_notification)
@@ -144,7 +154,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                 .setAutoCancel(true)
                 .setContentIntent(openIntent(null, group.hashCode()))
                 .build()
-            runCatching { nm.notify(group.hashCode(), summary) }
+            post(group.hashCode(), summary)
         }
     }
 
@@ -165,7 +175,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                 )
             )
             .build()
-        runCatching { nm.notify(("reauth" + account.id).hashCode(), n) }
+        post(("reauth" + account.id).hashCode(), n)
     }
 
     fun notifyCleaned(count: Int, byCategory: Map<com.trimail.domain.model.Category, Int>) {
@@ -188,7 +198,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
                 )
             )
             .build()
-        runCatching { nm.notify(9001, n) }
+        post(9001, n)
     }
 
     /** Cancels one email's notification, and its account summary if that was the last one in the group. */
