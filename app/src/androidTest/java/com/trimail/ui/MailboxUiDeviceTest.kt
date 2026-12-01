@@ -2,6 +2,9 @@ package com.trimail.ui
 
 import android.Manifest
 import android.graphics.Bitmap
+import android.content.ContentValues
+import android.provider.MediaStore
+import android.os.Environment
 import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -13,7 +16,6 @@ import com.trimail.MainActivity
 import com.trimail.data.local.AccountEntity
 import com.trimail.data.local.MessageEntity
 import com.trimail.data.local.TriMailDatabase
-import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,9 +58,25 @@ class MailboxUiDeviceTest {
 
     private fun screenshot(name: String) {
         val image = checkNotNull(automation.takeScreenshot()) { "Could not capture UI screenshot" }
-        val dir = File(instrumentation.targetContext.filesDir, "ui-audit").apply { mkdirs() }
-        File(dir, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        image.recycle()
+        val ctx = instrumentation.targetContext
+        // Public Downloads on this disposable API 35 emulator survives the runner uninstall.
+        // These images contain only synthetic account/message fixtures.
+        check(Build.VERSION.SDK_INT >= 29)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.png")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TriMailUiAudit/")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = checkNotNull(ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+        try {
+            checkNotNull(ctx.contentResolver.openOutputStream(uri)).use {
+                check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+            ctx.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        } finally {
+            image.recycle()
+        }
     }
 
     private fun sample(id: String, title: String) = MessageEntity(
