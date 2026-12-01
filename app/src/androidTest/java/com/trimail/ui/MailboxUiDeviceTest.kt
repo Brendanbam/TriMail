@@ -25,25 +25,25 @@ class MailboxUiDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation get() = instrumentation.uiAutomation
 
-    private fun findNode(root: AccessibilityNodeInfo?, label: String): AccessibilityNodeInfo? {
+    private fun findNode(root: AccessibilityNodeInfo?, label: String, exact: Boolean = false): AccessibilityNodeInfo? {
         root ?: return null
-        if (root.text?.toString()?.contains(label, ignoreCase = true) == true ||
-            root.contentDescription?.toString()?.contains(label, ignoreCase = true) == true) return root
-        for (i in 0 until root.childCount) findNode(root.getChild(i), label)?.let { return it }
+        fun matches(text: CharSequence?) = text?.toString()?.let { if (exact) it == label else it.contains(label, ignoreCase = true) } == true
+        if (matches(root.text) || matches(root.contentDescription)) return root
+        for (i in 0 until root.childCount) findNode(root.getChild(i), label, exact)?.let { return it }
         return null
     }
 
-    private fun waitFor(label: String): AccessibilityNodeInfo {
+    private fun waitFor(label: String, exact: Boolean = false): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + 15_000
         do {
-            findNode(automation.rootInActiveWindow, label)?.let { return it }
+            findNode(automation.rootInActiveWindow, label, exact)?.let { return it }
             SystemClock.sleep(100)
         } while (SystemClock.uptimeMillis() < deadline)
         error("Missing UI element: $label")
     }
 
-    private fun activate(label: String, long: Boolean = false) {
-        var node: AccessibilityNodeInfo? = waitFor(label)
+    private fun activate(label: String, long: Boolean = false, exact: Boolean = false) {
+        var node: AccessibilityNodeInfo? = waitFor(label, exact)
         while (node != null) {
             if (if (long) node.isLongClickable else node.isClickable) {
                 assertTrue(node.performAction(if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK))
@@ -72,7 +72,7 @@ class MailboxUiDeviceTest {
         messageIdHeader = null, inReplyTo = null, referencesHeader = null, notified = true,
     )
 
-    @Test fun inboxKeyboardControlsAndSelectionAreReachable() {
+    @Test fun inboxControlsAndAccountScopedSelectionAreReachable() {
         val ctx = instrumentation.targetContext
         if (Build.VERSION.SDK_INT >= 33) automation.grantRuntimePermission(ctx.packageName, Manifest.permission.POST_NOTIFICATIONS)
         val db = Room.databaseBuilder(ctx, TriMailDatabase::class.java, "trimail.db")
@@ -91,7 +91,7 @@ class MailboxUiDeviceTest {
                 waitFor("Work layout sample")
                 waitFor("Compose")
                 screenshot("inbox")
-                activate("Work")
+                activate("Work", exact = true)
                 waitFor("ui-work@example.invalid")
                 waitFor("Work layout sample")
                 activate("Work layout sample", long = true)

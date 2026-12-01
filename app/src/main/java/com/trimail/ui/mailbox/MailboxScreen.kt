@@ -275,6 +275,7 @@ fun MailboxScreen(
                 },
             ) else CommandBar(
                 query = query,
+                keyboardVisible = keyboardVisible,
                 onQuery = vm::setQuery,
                 refreshing = refreshing,
                 onSync = { vm.refresh() },
@@ -303,13 +304,13 @@ fun MailboxScreen(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
-                if (accounts.isNotEmpty()) {
+                if (accounts.isNotEmpty() && !keyboardVisible) {
                     TriageRadar(box, counts, unread.values.sum(), !searching, vm::selectMailbox)
                     MailboxSyncBanner(accounts, refreshing, pendingActions, failedActions, retrying, vm::retryFailed, vm::discardFailed) {
                         onNavigate("accounts")
                     }
                 }
-                if (accounts.isNotEmpty() && (searching || smartFolder)) {
+                if (accounts.isNotEmpty() && !keyboardVisible && (searching || smartFolder)) {
                     AccountFilterRow(accounts, accountFilter, vm::filterAccount)
                     if (accountFilter != null) Text(
                         "Radar counts include all accounts",
@@ -317,7 +318,7 @@ fun MailboxScreen(
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
-                if (!searching && !smartFolder && box !in setOf(Mailbox.SNOOZED, Mailbox.PINNED) && messages.size >= 500) {
+                if (!keyboardVisible && !searching && !smartFolder && box !in setOf(Mailbox.SNOOZED, Mailbox.PINNED) && messages.size >= 500) {
                     Text(
                         "Showing up to 500 cached conversations; more may exist.",
                         style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted,
@@ -488,6 +489,7 @@ private fun SelectionBar(
 @Composable
 private fun CommandBar(
     query: String,
+    keyboardVisible: Boolean,
     onQuery: (String) -> Unit,
     refreshing: Boolean,
     onSync: () -> Unit,
@@ -506,7 +508,7 @@ private fun CommandBar(
     ) {
         val stackedSearch = maxWidth < 435.dp || LocalDensity.current.fontScale >= 1.2f
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
+            if (!keyboardVisible || !stackedSearch) Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,

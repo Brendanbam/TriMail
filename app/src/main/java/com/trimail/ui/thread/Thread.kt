@@ -177,12 +177,20 @@ class ThreadViewModel @Inject constructor(
             .catch { emit(ThreadLookup(k, loaded = true, error = it.message ?: "Couldn't load message")) }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ThreadLookup(key.value))
 
+    private val _threadError = MutableStateFlow<String?>(null)
+    val threadError = _threadError.asStateFlow()
+    private val _attachmentError = MutableStateFlow<String?>(null)
+    val attachmentError = _attachmentError.asStateFlow()
     val thread = lookup.flatMapLatest { result ->
+        _threadError.value = null
         if (result.message == null) flowOf(emptyList()) else repo.observeThread(result.message.threadKey)
+            .catch { _threadError.value = it.message ?: "Conversation could not load"; emit(emptyList()) }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val attachments = lookup.flatMapLatest { result ->
+        _attachmentError.value = null
         if (result.message == null) flowOf(emptyList()) else repo.observeThreadAttachments(result.message.threadKey)
+            .catch { _attachmentError.value = it.message ?: "Attachments could not load"; emit(emptyList()) }
     }.map { l -> l.groupBy { it.messageKey } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
@@ -220,7 +228,8 @@ class ThreadViewModel @Inject constructor(
     /** Even if the UI was drawn a frame ago, do not apply an action to a different selection. */
     fun canActOn(expectedKey: String?): Boolean =
         expectedKey != null && key.value == expectedKey &&
-            lookup.value.key == expectedKey && lookup.value.message?.key == expectedKey && !_busy.value
+            lookup.value.key == expectedKey && lookup.value.message?.key == expectedKey && !_busy.value &&
+            _threadError.value == null && _attachmentError.value == null
 
     private fun isVisibleMessage(msgKey: String): Boolean {
         val head = lookup.value.message ?: return false
@@ -332,6 +341,8 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
     val lookup by vm.lookup.collectAsState()
     val observedThread by vm.thread.collectAsState()
     val attachments by vm.attachments.collectAsState()
+    val threadError by vm.threadError.collectAsState()
+    val attachmentError by vm.attachmentError.collectAsState()
     val accounts by vm.accounts.collectAsState()
     val settings by vm.settings.collectAsState()
     val allowed by vm.imagesAllowed.collectAsState()
@@ -349,7 +360,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
     val displayedThread = head?.let { h ->
         observedThread.filter { it.threadKey == h.threadKey }.ifEmpty { listOf(h) }
     }.orEmpty()
-    val actionsEnabled = head != null && !busy
+    val actionsEnabled = head != null && !busy && threadError == null && attachmentError == null
     val account = head?.let { accountMap[it.accountId] }
     val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
     val replyTarget = displayedThread.lastOrNull { !it.isOutgoing } ?: head
@@ -510,6 +521,13 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (threadError != null || attachmentError != null) item(key = "partial_error") {
+                    DeckCard(tint = MaterialTheme.colorScheme.error, modifier = Modifier.fillMaxWidth()) {
+                        Text("Some conversation details could not load", fontWeight = FontWeight.SemiBold)
+                        Text("Retry before replying, forwarding, or changing this conversation.", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                        PillButton("Retry loading", vm::retryLoading, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
                 item(key = "subject") {
                     Column {
                         Text(head.subject.ifBlank { "(no subject)" }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)

@@ -54,3 +54,11 @@ class UiComposeThread(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ThreadPartsFailureTest(unittest.TestCase):
+    def test_thread_and_attachment_errors_have_retry_feedback(self):
+        from pathlib import Path
+        thread = (Path(__file__).resolve().parents[1] / "app/src/main/java/com/trimail/ui/thread/Thread.kt").read_text()
+        self.assertTrue("_threadError.value = it.message" in thread)
+        self.assertTrue("_attachmentError.value = it.message" in thread)
+        self.assertTrue("Some conversation details could not load" in thread)

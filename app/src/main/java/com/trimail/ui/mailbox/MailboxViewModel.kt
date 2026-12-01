@@ -233,6 +233,7 @@ class MailboxViewModel @Inject constructor(
     }
 
     fun onSwipe(m: EmailMessage, action: SwipeAction) {
+        if (selection.value.isNotEmpty() || action == SwipeAction.NONE) return
         when (action) {
             SwipeAction.ARCHIVE -> launch("Archived") { repo.archive(m.key) }
             SwipeAction.DELETE -> launch("Moved to Trash") { repo.trash(m.key) }

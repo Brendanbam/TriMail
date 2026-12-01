@@ -156,11 +156,13 @@ fun SwipeableMessageRow(
     onLongClick: (() -> Unit)? = null,
 ) {
     val currentSwipe by rememberUpdatedState(onSwipe)
+    val left by rememberUpdatedState(swipeLeft)
+    val right by rememberUpdatedState(swipeRight)
     val state = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             when (value) {
-                SwipeToDismissBoxValue.StartToEnd -> currentSwipe(swipeRight)
-                SwipeToDismissBoxValue.EndToStart -> currentSwipe(swipeLeft)
+                SwipeToDismissBoxValue.StartToEnd -> currentSwipe(right)
+                SwipeToDismissBoxValue.EndToStart -> currentSwipe(left)
                 SwipeToDismissBoxValue.Settled -> Unit
             }
             false // always snap back; the list updates from the database
