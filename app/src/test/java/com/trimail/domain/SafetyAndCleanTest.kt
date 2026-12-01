@@ -76,6 +76,13 @@ class AutoCleanerTest {
     @Test fun cleansOldReadPromos() = assertTrue(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 10), s, now))
     @Test fun keepsRecentPromos() = assertFalse(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 3), s, now))
     @Test fun neverTouchesPrimary() = assertFalse(AutoCleaner.shouldClean(msg(Category.PRIMARY, 100), s, now))
+    @Test fun protectsManuallyImportantMailEvenFromPreviouslyPlannedCleaning() {
+        val marked = msg(Category.NEWSLETTERS, 10).copy(important = true)
+        assertFalse(AutoCleaner.shouldClean(marked, s, now))
+        assertFalse(AutoCleaner.shouldExecute(marked, s, now, CleanAction.ARCHIVE, automatic = true))
+        assertFalse(AutoCleaner.shouldExecute(marked, s, now, CleanAction.ARCHIVE, automatic = false))
+        assertTrue(AutoCleaner.shouldClean(marked.copy(important = false), s, now))
+    }
     @Test fun keepsPinned() = assertFalse(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 10, pinned = true), s, now))
     @Test fun keepsUnreadWhenOnlyRead() = assertFalse(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 10, read = false), s, now))
     @Test fun keepsBillsWhenNever() = assertFalse(AutoCleaner.shouldClean(msg(Category.BILLS, 400), s, now))

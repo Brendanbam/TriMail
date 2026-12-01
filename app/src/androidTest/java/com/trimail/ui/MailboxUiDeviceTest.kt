@@ -121,6 +121,15 @@ class MailboxUiDeviceTest {
                 screenshot("selection")
                 activate("Cancel selection")
                 waitFor("Search cached mail")
+                activate("Mark as important", exact = true)
+                waitFor("Remove important flag", exact = true)
+                activate("Important")
+                waitFor("Work layout sample")
+                assertTrue(findNode(automation.rootInActiveWindow, "Personal layout sample") == null)
+                activate("Remove important flag", exact = true)
+                waitFor("No important email")
+                assertTrue(runBlocking { db.messageDao().getByKey("ui-ui-work")?.important == false })
+
             }
         } finally {
             runBlocking { ids.forEach { id -> db.messageDao().deleteAccount(id); db.accountDao().delete(id) } }

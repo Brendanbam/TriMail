@@ -10,7 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AccountEntity::class, MessageEntity::class, MessageFts::class, AttachmentEntity::class, RuleEntity::class,
         PendingActionEntity::class, CleanHistoryEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class TriMailDatabase : RoomDatabase() {
@@ -55,6 +55,12 @@ abstract class TriMailDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_clean_history_accountId ON clean_history (accountId)")
             }
         }
-        val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        /** v4 -> v5: local user-selected Important flags; no cached messages are removed. */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN important INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+        val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
     }
 }

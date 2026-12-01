@@ -128,6 +128,7 @@ class MailRepositoryImpl @Inject constructor(
         Mailbox.SPAM -> messages.observeFolder(Folder.SPAM.name, accountId, null).domain()
         Mailbox.SNOOZED -> messages.observeSnoozed(accountId).domain()
         Mailbox.PINNED -> messages.observePinned(accountId).domain()
+        Mailbox.IMPORTANT -> messages.observeImportant(accountId).domain()
         Mailbox.NEEDS_REPLY -> ticker.flatMapLatest { now -> messages.observeNeedsReply(accountId, 0L) }.domain()
         Mailbox.WAITING_ON -> combine(settings.settings, ticker) { s, now -> s.waitingOnDays to now }.flatMapLatest { (days, now) ->
             messages.observeWaitingOn(accountId, now - days * dayMs, 0L)
@@ -162,7 +163,7 @@ class MailRepositoryImpl @Inject constructor(
             Mailbox.INBOX to inbox, Mailbox.NEEDS_REPLY to reply, Mailbox.WAITING_ON to waiting,
             Mailbox.SNOOZED to snoozed, Mailbox.PINNED to pinned,
         )
-    }
+    }.combine(messages.countImportant()) { counts, important -> counts + (Mailbox.IMPORTANT to important) }
 
     override fun observePendingActions(): Flow<Int> = pending.observeCount()
     override fun observeFailedActions(): Flow<Int> = pending.observeFailedCount()
@@ -717,6 +718,12 @@ class MailRepositoryImpl @Inject constructor(
     }
 
     override suspend fun setPinned(key: String, pinned: Boolean) = stateLock.mutex.withLock { messages.setPinned(key, pinned) }
+
+    override suspend fun setImportant(key: String, important: Boolean) {
+        stateLock.mutex.withLock {
+            check(messages.setImportant(key, important) > 0) { "Message no longer available" }
+        }
+    }
     override suspend fun dismissFollowUp(key: String) = messages.dismissFollowUp(key)
     override suspend fun restoreFollowUp(key: String) = messages.restoreFollowUp(key)
 

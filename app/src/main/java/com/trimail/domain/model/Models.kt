@@ -16,7 +16,7 @@ data class MailAccount(
 )
 
 enum class Category(val title: String, val short: String) {
-    PRIMARY("Primary / Important", "Primary"),
+    PRIMARY("Primary", "Primary"),
     RECEIPTS("Receipts & Orders", "Receipts"),
     BILLS("Bills & Subscriptions", "Bills"),
     NEWSLETTERS("Newsletters & Promos", "Promos"),
@@ -30,6 +30,7 @@ enum class Mailbox(val title: String) {
     WAITING_ON("Waiting On"),
     SNOOZED("Snoozed"),
     PINNED("Pinned"),
+    IMPORTANT("Important"),
     SENT("Sent"),
     ARCHIVE("Archive"),
     TRASH("Trash"),
@@ -128,6 +129,7 @@ data class EmailMessage(
     val calendar: String? = null,
     val replyTo: String? = null,
     val followUpDismissed: Boolean = false,
+    val important: Boolean = false,
 ) {
     val displayFrom: String get() = fromName.ifBlank { fromEmail }
 }

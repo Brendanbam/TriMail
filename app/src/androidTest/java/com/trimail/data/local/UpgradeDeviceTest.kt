@@ -8,6 +8,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.trimail.MainActivity
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -71,6 +72,19 @@ class UpgradeDeviceTest {
                     assertEquals("Preserve my email", message.subject)
                     assertEquals("Cached body", message.bodyText)
                     assertEquals(null, message.replyTo)
+                    assertFalse(message.important)
+                    val dao = db.messageDao()
+                    dao.setImportant(message.msgKey, true)
+                    // A refresh from either provider may carry only fresh remote state.
+                    dao.upsertMerging(message.copy(subject = "Refreshed mail"))
+                    assertEquals("Refreshed mail", dao.getByKey(message.msgKey)!!.subject)
+                    assertEquals(true, dao.getByKey(message.msgKey)!!.important)
+                    assertEquals(listOf(message.msgKey), dao.observeImportant("test-account").first().map { it.msgKey })
+                    assertEquals(1, dao.countImportant().first())
+                    dao.setImportant(message.msgKey, false)
+                    dao.upsertMerging(message.copy(subject = "Refreshed again", important = true))
+                    assertFalse(dao.getByKey(message.msgKey)!!.important)
+                    assertEquals(0, dao.countImportant().first())
                     val action = db.pendingActionDao().all().single()
                     assertEquals("TRASH", action.action)
                     assertEquals(2, action.attempts)

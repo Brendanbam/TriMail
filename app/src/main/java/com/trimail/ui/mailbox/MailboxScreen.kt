@@ -63,6 +63,8 @@ import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.ManageAccounts
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.filled.QuestionAnswer
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.automirrored.filled.Rule
@@ -155,6 +157,7 @@ private data class RadarItem(val box: Mailbox, val label: String, val icon: Imag
 
 private val radar = listOf(
     RadarItem(Mailbox.INBOX, "All Active", Icons.Default.Inbox, Color(0xFF3B82F6)),
+    RadarItem(Mailbox.IMPORTANT, "Important", Icons.Default.Flag, Color(0xFFF59E0B)),
     RadarItem(Mailbox.NEEDS_REPLY, "Needs Reply", Icons.Default.QuestionAnswer, Color(0xFFF59E0B)),
     RadarItem(Mailbox.WAITING_ON, "Waiting On", Icons.Default.HourglassTop, Color(0xFF14B8A6)),
     RadarItem(Mailbox.PINNED, "Pinned", Icons.Default.PushPin, Color(0xFF8B5CF6)),
@@ -212,7 +215,7 @@ fun MailboxScreen(
     val dark = Deck.colors.isDark
     val accountMap = accounts.associateBy { it.id }
     val searching = query.isNotBlank()
-    val smartFolder = box == Mailbox.WAITING_ON || box == Mailbox.NEEDS_REPLY
+    val smartFolder = box in setOf(Mailbox.WAITING_ON, Mailbox.NEEDS_REPLY, Mailbox.IMPORTANT)
     val resultsMatch = results.mailbox == box && results.account == accountFilter && results.text == query
     val loading = !resultsMatch || results.loading
     val messages = if (loading) emptyList() else results.messages
@@ -345,6 +348,12 @@ fun MailboxScreen(
                             emptyTitle = "No cached matches for “$query”",
                             description = "Search covers downloaded subjects, senders, bodies and attachment names (except spam). Older inbox mail is downloaded gradually.",
                         )
+                        box == Mailbox.IMPORTANT -> MessageList(
+                            messages, env,
+                            header = "${messages.size} important email${if (messages.size == 1) "" else "s"} · ${accountLabel ?: "All accounts"}",
+                            emptyTitle = "No important email",
+                            description = "Tap the flag on any email to save it here. Archived emails are included. TriMail flags are stored on this device.",
+                        )
                         smartFolder -> MessageList(
                             messages, env,
                             header = "${messages.size} conversation${if (messages.size == 1) "" else "s"} · ${box.title} · ${accountLabel ?: "All accounts"}",
@@ -464,6 +473,8 @@ private fun SelectionBar(
                         DropdownMenuItem(text = { Text("Archive selected") }, leadingIcon = { Icon(Icons.Default.Archive, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.ARCHIVE) })
                         DropdownMenuItem(text = { Text("Move selected to Trash") }, leadingIcon = { Icon(Icons.Default.Delete, null) }, onClick = { menu = false; confirm = MailboxViewModel.Bulk.TRASH })
                     }
+                    DropdownMenuItem(text = { Text("Mark as important") }, leadingIcon = { Icon(Icons.Default.Flag, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.IMPORTANT) })
+                    DropdownMenuItem(text = { Text("Remove important flag") }, leadingIcon = { Icon(Icons.Outlined.Flag, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.NOT_IMPORTANT) })
                     DropdownMenuItem(text = { Text("Mark unread") }, leadingIcon = { Icon(Icons.Default.MarkEmailUnread, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.UNREAD) })
                     if (canRestore) DropdownMenuItem(text = { Text("Restore to inbox") }, leadingIcon = { Icon(Icons.Default.Inbox, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.RESTORE) })
                     if (inSpam) DropdownMenuItem(text = { Text("Not spam") }, leadingIcon = { Icon(Icons.Default.Inbox, null) }, onClick = { menu = false; onAction(MailboxViewModel.Bulk.NOT_SPAM) })
@@ -979,6 +990,7 @@ private fun DeckMessage(m: EmailMessage, env: RowEnv) {
         onClick = { if (env.selection.isNotEmpty()) env.vm.toggleSelect(m.key) else env.onOpen(m.key) },
         checked = m.key in env.selection,
         onLongClick = { env.vm.toggleSelect(m.key) },
+        onImportant = if (env.selection.isEmpty()) ({ env.vm.setImportant(m.key, !m.important) }) else null,
         waiting = env.box == Mailbox.WAITING_ON,
         trailing = { if (env.selection.isEmpty()) Trailing(env, m) },
     )

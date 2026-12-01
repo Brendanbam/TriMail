@@ -56,6 +56,7 @@ interface MailRepository {
     suspend fun snooze(key: String, until: Long)
     suspend fun unsnooze(key: String)
     suspend fun setPinned(key: String, pinned: Boolean)
+    suspend fun setImportant(key: String, important: Boolean)
     suspend fun dismissFollowUp(key: String)
     suspend fun restoreFollowUp(key: String)
     suspend fun unsubscribe(key: String): UnsubscribeOutcome

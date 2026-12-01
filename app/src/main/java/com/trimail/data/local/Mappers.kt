@@ -45,6 +45,7 @@ fun MessageEntity.toDomain() = EmailMessage(
     calendar = calendar,
     replyTo = replyTo,
     followUpDismissed = followUpDismissed,
+    important = important,
 )
 
 fun AccountEntity.toDomain() = MailAccount(
