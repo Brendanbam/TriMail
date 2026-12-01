@@ -7,6 +7,7 @@ import com.trimail.data.local.AccountEntity
 import com.trimail.data.local.AttachmentEntity
 import com.trimail.data.local.MessageEntity
 import com.trimail.data.prefs.SecureStore
+import com.trimail.data.remote.CleanupProtectedException
 import com.trimail.data.remote.FolderMove
 import com.trimail.data.remote.KnownIds
 import com.trimail.data.remote.Keys
@@ -143,7 +144,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
             val resetBackfill: Boolean
             val low: Long
             try {
-                incoming = fetchNew(account, inbox, Folder.INBOX, account.yahooInboxLastUid, account.yahooInboxValidity, INITIAL_INBOX)
+                incoming = fetchNew(account, inbox, Folder.INBOX, account.yahooInboxLastUid, account.yahooInboxValidity, INITIAL_INBOX, known)
                 resetBackfill = incoming.validity != account.yahooInboxValidity
                 low = if (resetBackfill) incoming.firstUid else account.yahooInboxLowUid
                 try {
@@ -163,7 +164,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 if (sent.exists()) {
                     sent.open(JFolder.READ_ONLY)
                     try {
-                        sentMail = fetchNew(account, sent, Folder.SENT, account.yahooSentLastUid, account.yahooSentValidity, INITIAL_SENT)
+                        sentMail = fetchNew(account, sent, Folder.SENT, account.yahooSentLastUid, account.yahooSentValidity, INITIAL_SENT, known)
                         reconcileWindow(account, sent, Folder.SENT, known, reconcile, sentMail)
                     } finally {
                         sent.close(false)
@@ -226,13 +227,14 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         }
     }
 
-    private fun fetchNew(
+    private suspend fun fetchNew(
         account: AccountEntity,
         folder: IMAPFolder,
         kind: Folder,
         lastUid: Long,
         savedValidity: Long,
         initialCount: Int,
+        known: KnownIds,
     ): NewMail {
         val validity = YahooUid.checkedUid(folder.uidValidity)
         val resume = validity == savedValidity
@@ -251,8 +253,9 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         // Even on a first-sync parse failure, remember the original starting UID.
         // A newly arriving message must not shift the initial window past that failure.
         val cursor = if (resume) lastUid else (first - 1).coerceAtLeast(0)
+        val cache = cachedKeys(account, folder, validity, fresh, known)
         val progress = YahooUid.consumePrefix(cursor, fresh, true) { uid ->
-            parse(account, folder, byUid.getValue(uid), kind, validity, uid)
+            parse(account, folder, byUid.getValue(uid), kind, validity, uid, cache)
         }
         return NewMail(progress.values, progress.cursor, validity, first, progress.complete)
     }
@@ -272,6 +275,22 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
 
     private fun remoteId(folder: IMAPFolder, validity: Long, uid: Long): String =
         YahooUid.encode(if (folder.fullName.equals(INBOX, ignoreCase = true)) INBOX else folder.fullName, validity, uid)
+
+    private fun legacyRemoteId(folder: IMAPFolder, uid: Long): String = "${folder.fullName}|$uid"
+
+    /** Look up exact id/key pairs; key existence alone cannot identify a moved or legacy message. */
+    private suspend fun cachedKeys(
+        account: AccountEntity,
+        folder: IMAPFolder,
+        validity: Long,
+        uids: Collection<Long>,
+        known: KnownIds,
+    ): Map<String, String> {
+        if (uids.isEmpty()) return emptyMap()
+        val candidates = uids.map { remoteId(folder, validity, it) } +
+            if (validity == savedValidity(account, folder.fullName)) uids.map { legacyRemoteId(folder, it) } else emptyList()
+        return known.keysForRemoteIds(candidates)
+    }
 
     private suspend fun reconcileWindow(
         account: AccountEntity,
@@ -299,15 +318,15 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
             ids.getValue(uid) !in have && ids.getValue(uid) !in downloaded &&
                 (fetched == null || uid <= fetched.last)
         }
-        val legacyIds = missing.keys.associateWith { "${folder.fullName}|$it" }
-        val legacyHave = known.of(legacyIds.values.toList())
+        val cache = cachedKeys(account, folder, validity, missing.keys, known)
         val keys = missing.mapValues { (uid, message) ->
             header(message, "Message-ID")?.let { Keys.imapMessage(account.id, it, ids.getValue(uid)) }
         }
         val knownKeys = known.messageKeys(keys.values.filterNotNull())
         val reparses = missing.filter { (uid, _) ->
             (fetched != null && validity == savedValidity(account, folder.fullName) &&
-                legacyIds.getValue(uid) in legacyHave) || keys[uid]?.let { it in knownKeys } == true ||
+                cache[legacyRemoteId(folder, uid)] == Keys.imapMessage(account.id, null, legacyRemoteId(folder, uid))) ||
+                keys[uid]?.let { it in knownKeys } == true ||
                 // Recover a missed parse inside the previously downloaded inbox range.
                 (kind == Folder.INBOX && backfillLow > 0 && uid >= backfillLow)
         }
@@ -327,7 +346,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 out.moves[id] = move
             } else if (uid in reparses) {
                 try {
-                    out.messages += parse(account, folder, m, kind, validity, uid)
+                    out.messages += parse(account, folder, m, kind, validity, uid, cache)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -342,7 +361,10 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
     private fun header(m: Message, name: String): String? =
         m.getHeader(name)?.firstOrNull()?.let { runCatching { MimeUtility.unfold(it) }.getOrDefault(it) }
 
-    private fun parse(account: AccountEntity, folder: IMAPFolder, m: Message, kind: Folder, validity: Long, uid: Long): RawMail {
+    private fun parse(
+        account: AccountEntity, folder: IMAPFolder, m: Message, kind: Folder, validity: Long, uid: Long,
+        cache: Map<String, String> = emptyMap(),
+    ): RawMail {
         (m as? IMAPMessage)?.peek = true // never set \Seen as a side-effect of syncing
         check(folder.getUID(m) == uid && folder.uidValidity == validity) { "Yahoo mailbox changed while downloading" }
         val remoteId = remoteId(folder, validity, uid)
@@ -381,7 +403,8 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         val subject = m.subject.orEmpty()
         val precedence = header(m, "Precedence")?.lowercase()
         return RawMail(
-            key = Keys.imapMessage(account.id, messageId, remoteId),
+            key = YahooUid.cacheKey(account.id, messageId, remoteId, legacyRemoteId(folder, uid),
+                savedValidity(account, folder.fullName), cache),
             accountId = account.id,
             remoteId = remoteId,
             remoteThreadId = null,
@@ -458,9 +481,12 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
         } }
     }
 
-    private suspend fun moveTo(account: AccountEntity, msg: MessageEntity, destination: String?): String = withContext(Dispatchers.IO) {
+    private suspend fun moveTo(
+        account: AccountEntity, msg: MessageEntity, destination: String?, cleanupRequireRead: Boolean? = null,
+    ): String = withContext(Dispatchers.IO) {
         withStore(account) { store ->
             val id = YahooUid.parse(msg.remoteId)
+            if (cleanupRequireRead != null && !sameFolder(id.folder, INBOX)) throw CleanupProtectedException()
             val destName = destination ?: findJunk(store) ?: error("Yahoo spam folder could not be located")
             val src = store.getFolder(id.folder) as IMAPFolder
             src.open(JFolder.READ_WRITE)
@@ -470,6 +496,9 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 requireSafeMove(store)
                 val dest = store.getFolder(destName) as IMAPFolder
                 if (!dest.exists()) check(dest.create(JFolder.HOLDS_MESSAGES)) { "Could not create Yahoo destination folder" }
+                // Cleanup must read protection flags from the same selected folder, after
+                // identity verification and just before its MOVE, not from a previous session.
+                if (cleanupRequireRead != null && !canCleanMessage(m, cleanupRequireRead)) throw CleanupProtectedException()
                 // No COPY/DELETE/EXPUNGE fallback: even a failed MOVE response may have
                 // moved the message. Folder-wide expunge could delete unrelated mail.
                 val result = src.moveUIDMessages(arrayOf(m), dest)
@@ -539,12 +568,19 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                 inbox.open(JFolder.READ_ONLY)
                 try {
                     val m = requireMessage(account, inbox, msg, id)
-                    YahooUid.canClean(m.isSet(Flags.Flag.FLAGGED), m.isSet(Flags.Flag.SEEN), m.isSet(Flags.Flag.DELETED), requireRead)
+                    canCleanMessage(m, requireRead)
                 } finally {
                     inbox.close(false)
                 }
             }
         }
+
+    private fun canCleanMessage(message: Message, requireRead: Boolean): Boolean =
+        YahooUid.canClean(message.isSet(Flags.Flag.FLAGGED), message.isSet(Flags.Flag.SEEN),
+            message.isSet(Flags.Flag.DELETED), requireRead)
+
+    override suspend fun cleanOne(account: AccountEntity, msg: MessageEntity, trash: Boolean, requireRead: Boolean): String? =
+        moveTo(account, msg, if (trash) TRASH else ARCHIVE, cleanupRequireRead = requireRead)
 
     override suspend fun cleanMany(account: AccountEntity, msgs: List<MessageEntity>, trash: Boolean): Map<String, String?> =
         withContext(Dispatchers.IO) {

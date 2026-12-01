@@ -36,6 +36,11 @@ class QueueTest(unittest.TestCase):
         self.sql('retryFailed')
         self.assertEqual(self.sql('observeFailedCount').fetchone()[0],0)
         self.assertEqual(self.sql('observeCount').fetchone()[0],2)
+    def test_discard_paused_does_not_delete_mail_or_active_actions(self):
+        self.migrate()
+        self.sql('discardFailed')
+        self.assertEqual(self.db.execute('SELECT subject FROM messages').fetchone()[0], 'Keep me')
+        self.assertEqual(self.db.execute('SELECT action FROM pending_actions').fetchall(), [('READ',)])
     def test_successful_move_retargets_only_matching_queued_identity(self):
         self.migrate()
         self.db.execute("UPDATE pending_actions SET expectedRemoteId='Inbox|3|11' WHERE id=2")

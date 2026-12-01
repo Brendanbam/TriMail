@@ -120,9 +120,9 @@ class AutoCleanViewModel @Inject constructor(
         settingsRepo.setAutoClean(block(settings.value.autoClean))
     }
 
-    fun cleanNow() = viewModelScope.launch {
+    fun cleanNow(confirmedPlan: CleanPlan) = viewModelScope.launch {
         working.value = true
-        val n = runCatching { coordinator.cleanNow() }.getOrElse { _msg.tryEmit(it.message ?: "Clean failed"); -1 }
+        val n = runCatching { coordinator.cleanNow(confirmedPlan) }.getOrElse { _msg.tryEmit(it.message ?: "Clean failed"); -1 }
         working.value = false
         if (n >= 0) _msg.tryEmit("$n moves confirmed by your mail providers. Pending changes are shown separately.")
         refreshPreview()
@@ -163,7 +163,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
     val working by vm.working.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    var confirm by remember { mutableStateOf(false) }
+    var confirmPlan by remember { mutableStateOf<CleanPlan?>(null) }
 
     LaunchedEffect(vm) {
         vm.messages.collect { m ->
@@ -252,7 +252,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                             }
                         } else {
                             PillButton(
-                                "Clean now", { confirm = true }, icon = Icons.Default.CleaningServices,
+                                "Clean now", { confirmPlan = plan }, icon = Icons.Default.CleaningServices,
                                 color = Category.RECEIPTS.color(), filled = true, modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -304,18 +304,18 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
         }
     }
 
-    if (confirm) {
+    confirmPlan?.let { confirmed ->
         AlertDialog(
-            onDismissRequest = { confirm = false },
-            title = { Text("Clean ${plan.size} messages?") },
+            onDismissRequest = { confirmPlan = null },
+            title = { Text("Clean ${confirmed.size} messages?") },
             text = {
                 Text(
-                    if (s.promoAction == CleanAction.TRASH) "Promos go to Trash; receipts and bills are archived. This also happens in Gmail and Yahoo."
+                    if (confirmed.items.any { it.action == CleanAction.TRASH }) "Promos go to Trash; receipts and bills are archived. This also happens in Gmail and Yahoo."
                     else "Everything is archived — still searchable and still in Gmail / Yahoo, just out of your inbox."
                 )
             },
-            confirmButton = { TextButton(onClick = { confirm = false; vm.cleanNow() }) { Text("Clean") } },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+            confirmButton = { TextButton(onClick = { confirmPlan = null; vm.cleanNow(confirmed) }) { Text("Clean") } },
+            dismissButton = { TextButton(onClick = { confirmPlan = null }) { Text("Cancel") } },
         )
     }
 }

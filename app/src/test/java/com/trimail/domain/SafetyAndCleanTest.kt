@@ -4,6 +4,7 @@ import com.trimail.domain.classify.AutoCleaner
 import com.trimail.domain.classify.EmailSafety
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.Category
+import com.trimail.domain.model.CleanAction
 import com.trimail.domain.model.EmailMessage
 import com.trimail.domain.model.Folder
 import com.trimail.domain.model.TrackingInfo
@@ -62,6 +63,16 @@ class AutoCleanerTest {
 
     private val s = AutoCleanSettings(enabled = true, promoDays = 7, receiptDays = 7, billDays = 0, onlyRead = true)
 
+    @Test fun disabledAutomaticCleanupDoesNotReplayButManualCleanupWorks() {
+        val candidate = msg(Category.NEWSLETTERS, 10)
+        val disabled = s.copy(enabled = false)
+        assertFalse(AutoCleaner.shouldExecute(candidate, disabled, now, CleanAction.ARCHIVE, automatic = true))
+        assertTrue(AutoCleaner.shouldExecute(candidate, disabled, now, CleanAction.ARCHIVE, automatic = false))
+    }
+    @Test fun changedCleanupActionCannotSilentlyUpgradeArchiveToTrash() {
+        assertFalse(AutoCleaner.shouldExecute(msg(Category.NEWSLETTERS, 10), s.copy(promoAction = CleanAction.TRASH),
+            now, CleanAction.ARCHIVE, automatic = false))
+    }
     @Test fun cleansOldReadPromos() = assertTrue(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 10), s, now))
     @Test fun keepsRecentPromos() = assertFalse(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 3), s, now))
     @Test fun neverTouchesPrimary() = assertFalse(AutoCleaner.shouldClean(msg(Category.PRIMARY, 100), s, now))

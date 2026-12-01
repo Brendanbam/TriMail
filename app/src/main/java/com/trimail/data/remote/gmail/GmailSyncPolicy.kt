@@ -38,6 +38,28 @@ internal fun gmailFolder(labels: Set<String>): Folder? = when {
 internal fun gmailCleanupAllowed(labels: Set<String>, requireRead: Boolean): Boolean =
     gmailFolder(labels) == Folder.INBOX && "STARRED" !in labels && (!requireRead || "UNREAD" !in labels)
 
+/**
+ * Folder intents supersede earlier failed optimistic moves. Inspect the current remote labels
+ * instead of the cached folder, and leave Trash through Gmail's dedicated untrash operation
+ * before applying the latest requested folder. INBOX/SPAM changes preserve all other labels.
+ */
+internal suspend fun applyGmailFolderIntent(
+    labels: Set<String>,
+    target: Folder,
+    untrash: suspend () -> Unit,
+    modify: suspend (add: List<String>, remove: List<String>) -> Unit,
+) {
+    if (gmailFolder(labels) == null) throw IOException("Gmail message is not in a supported mail folder")
+    val (add, remove) = when (target) {
+        Folder.ARCHIVE -> emptyList<String>() to listOf("INBOX", "SPAM")
+        Folder.SPAM -> listOf("SPAM") to listOf("INBOX")
+        Folder.INBOX -> listOf("INBOX") to listOf("SPAM")
+        else -> error("Unsupported Gmail folder intent")
+    }
+    if ("TRASH" in labels) untrash()
+    modify(add, remove)
+}
+
 /** A failed transport may have submitted a send; the client must not replay it transparently. */
 internal fun gmailSendClient(http: OkHttpClient): OkHttpClient = http.newBuilder()
     .retryOnConnectionFailure(false)

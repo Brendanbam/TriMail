@@ -171,6 +171,15 @@ class MailRepositoryImpl @Inject constructor(
         scheduler.syncNow()
     }
 
+    override suspend fun discardFailedActions() = stateLock.mutex.withLock {
+        db.withTransaction {
+            val affected = pending.all().filter { it.attempts >= MAX_ATTEMPTS }.map { it.accountId }.distinct()
+            pending.discardFailed()
+            affected.forEach { accounts.resetSyncCursor(it) }
+        }
+        scheduler.syncNow()
+    }
+
     override fun observePackages() = messages.observePackages().domain()
     override fun observeBills() = messages.observeBills().domain()
     override suspend fun getMessage(key: String) = messages.getByKey(key)?.toDomain()
@@ -213,12 +222,25 @@ class MailRepositoryImpl @Inject constructor(
             override suspend fun all() = messages.allRemoteIds(account.id)
             override suspend fun messageKeys(keys: List<String>) =
                 keys.chunked(500).flatMapTo(HashSet()) { messages.knownKeys(account.id, it) }
+            override suspend fun remoteIdsForKeys(keys: List<String>) =
+                keys.chunked(500).flatMap { messages.getByKeys(it) }
+                    .filter { it.accountId == account.id }.associate { it.msgKey to it.remoteId }
+            override suspend fun keysForRemoteIds(ids: List<String>) =
+                ids.chunked(500).flatMap { messages.keysForRemoteIds(account.id, it) }
+                    .groupBy { it.remoteId }.filterValues { it.size == 1 }
+                    .mapValues { it.value.single().msgKey }
         })
         val remoteArchive = mutableListOf<MessageEntity>()
         val remoteRead = mutableListOf<MessageEntity>()
         val remoteSpam = mutableListOf<MessageEntity>()
 
         db.withTransaction {
+            if (account.type == AccountType.YAHOO.name) {
+                if (account.yahooInboxValidity > 0L && account.yahooInboxValidity != result.updatedAccount.yahooInboxValidity)
+                    messages.quarantineYahooFolder(account.id, "Inbox|")
+                if (account.yahooSentValidity > 0L && account.yahooSentValidity != result.updatedAccount.yahooSentValidity)
+                    messages.quarantineYahooFolder(account.id, "Sent|")
+            }
             for (raw in result.messages) {
                 val st = store(raw, notified = result.initial, ruleList)
                 if (st.isNew && !result.initial) {
@@ -352,7 +374,20 @@ class MailRepositoryImpl @Inject constructor(
     private suspend fun overlayPending(a: AccountEntity) {
         for (item in pending.forAccount(a.id)) {
             val m = messages.getByKeys(listOf(item.msgKey)).firstOrNull()
-            if (m == null || !identityMatches(a, m, item)) { pending.pause(item.id); continue }
+            if (m == null || !identityMatches(a, m, item)) {
+                // A MOVE may finish server-side but lose its response. Only resolve (never replay)
+                // a changed UID if reconciliation found the stable message in the requested folder.
+                val target = targetFolder(item.action)
+                if (m != null && a.type == AccountType.YAHOO.name && item.expectedRemoteId != null &&
+                    m.messageIdHeader != null && m.remoteId.split('|').size == 3 &&
+                    target != null && target.name == m.folder) {
+                    if (item.cleanup != null) cleanHistory.save(com.trimail.data.local.CleanHistoryEntity(
+                        m.msgKey, a.id, item.action, System.currentTimeMillis()))
+                    if (item.action == A_RESTORE) cleanHistory.delete(m.msgKey)
+                    pending.delete(item.id)
+                } else pending.pause(item.id)
+                continue
+            }
             if (item.cleanup == null) applyIntent(m.msgKey, item.action)
         }
     }
@@ -385,19 +420,19 @@ class MailRepositoryImpl @Inject constructor(
             if (a.lastError != null) return false
             val policy = settings.current().autoClean
             val domain = m.toDomain()
+            val cleanAction = if (item.action == A_TRASH) CleanAction.TRASH else CleanAction.ARCHIVE
             if (m.folder != Folder.INBOX.name ||
-                (item.cleanup == "POLICY" && (!AutoCleaner.shouldClean(domain, policy, System.currentTimeMillis()) ||
-                    AutoCleaner.actionFor(domain.category, policy).name != item.action))) {
+                (item.cleanup != "SENDER" && !AutoCleaner.shouldExecute(domain, policy, System.currentTimeMillis(),
+                    cleanAction, item.cleanup == "AUTO"))) {
                 pending.delete(id) // No longer eligible: deliberately cancel cleanup, never hide the email.
                 return false
             }
         }
         try {
-            if (item.cleanup != null && !provider(a).canClean(a, m, item.cleanup == "POLICY" && settings.current().autoClean.onlyRead)) {
-                pending.delete(id)
-                return false
-            }
-            val newRemote = perform(a, m, item.action)
+            val newRemote = if (item.cleanup != null) {
+                provider(a).cleanOne(a, m, item.action == A_TRASH,
+                    item.cleanup != "SENDER" && settings.current().autoClean.onlyRead)
+            } else perform(a, m, item.action)
             db.withTransaction {
                 if (newRemote != null) {
                     messages.setFolderAndRemote(m.msgKey, targetFolder(item.action)?.name ?: m.folder, newRemote)
@@ -412,6 +447,9 @@ class MailRepositoryImpl @Inject constructor(
             }
             return true
         } catch (e: CancellationException) { throw e }
+        catch (e: com.trimail.data.remote.CleanupProtectedException) {
+            pending.delete(id)
+        }
         catch (e: ReauthRequiredException) {
             accounts.setStatus(a.id, true, e.message)
         } catch (e: Exception) {
@@ -509,13 +547,20 @@ class MailRepositoryImpl @Inject constructor(
             val rr = applyRules(m, ruleList)
             val e = rr.entity; val archive = rr.archive; val read = rr.read
             if (e != m) {
-                // Light rows have no bodies, so write only the rule-controlled fields.
-                messages.applyRuleResult(e.msgKey, e.labels, e.folder, e.muted, e.isRead, e.notified, e.needsReply, e.pinned)
-                changed++
                 val acct = accountMap[m.accountId] ?: continue
-                if (rr.spam) { remote(acct, m, A_SPAM); continue }
-                if (read && !m.isRead) remote(acct, m, A_READ)
-                if (archive) remote(acct, m, A_ARCHIVE)
+                val ids = db.withTransaction {
+                    messages.applyRuleResult(e.msgKey, e.labels, e.folder, e.muted, e.isRead, e.notified, e.needsReply, e.pinned)
+                    buildList {
+                        if (rr.spam) add(recordIntent(acct, m, A_SPAM))
+                        else {
+                            if (read && !m.isRead) add(recordIntent(acct, m, A_READ))
+                            if (archive) add(recordIntent(acct, m, A_ARCHIVE))
+                        }
+                    }
+                }
+                changed++
+                if (ids.isNotEmpty()) scheduler.scheduleRetry()
+                ids.forEach { attempt(it) }
             }
         }
         changed
@@ -653,30 +698,31 @@ class MailRepositoryImpl @Inject constructor(
     }
 
     override suspend fun move(key: String, target: MoveTarget) = when (target) {
-        is MoveTarget.ToCategory -> messages.setCategory(key, target.category.name)
+        is MoveTarget.ToCategory -> stateLock.mutex.withLock { messages.setCategory(key, target.category.name) }
         MoveTarget.ToArchive -> archive(key)
         MoveTarget.ToTrash -> trash(key)
         MoveTarget.ToSpam -> reportSpam(key)
     }
 
-    override suspend fun snooze(key: String, until: Long) {
+    override suspend fun snooze(key: String, until: Long) = stateLock.mutex.withLock {
         messages.setSnooze(key, until)
         scheduler.scheduleSnooze(key, until)
     }
 
     override suspend fun unsnooze(key: String) {
-        messages.setSnooze(key, null)
+        stateLock.mutex.withLock { messages.setSnooze(key, null) }
         setRead(key, false) // also marks it unread on Gmail/Yahoo so the next sync doesn't flip it back
         scheduler.cancelSnooze(key)
     }
 
-    override suspend fun setPinned(key: String, pinned: Boolean) = messages.setPinned(key, pinned)
+    override suspend fun setPinned(key: String, pinned: Boolean) = stateLock.mutex.withLock { messages.setPinned(key, pinned) }
     override suspend fun dismissFollowUp(key: String) = messages.dismissFollowUp(key)
     override suspend fun restoreFollowUp(key: String) = messages.restoreFollowUp(key)
 
     private val unsubscribeHttp by lazy {
         http.newBuilder().connectionPool(ConnectionPool()).proxy(java.net.Proxy.NO_PROXY).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
-            .dns(Dns { host ->
+            .dns(object : Dns {
+                override fun lookup(host: String): List<java.net.InetAddress> {
                 val addresses = Dns.SYSTEM.lookup(host)
                 if (addresses.any { address ->
                     val b = address.address
@@ -688,7 +734,8 @@ class MailRepositoryImpl @Inject constructor(
                         (b.size == 4 && (first == 0 || first >= 224 || (first == 100 && second in 64..127) ||
                             (first == 198 && second in 18..19)))
                 }) throw UnknownHostException("Unsubscribe destination is not a public address")
-                addresses
+                return addresses
+                }
             }).build()
     }
 
@@ -769,10 +816,10 @@ class MailRepositoryImpl @Inject constructor(
                 if (account.needsReauth || account.lastError != null) return@mapNotNull null
                 val m = messages.getByKeys(listOf(item.key)).firstOrNull() ?: return@mapNotNull null
                 if (m.accountId != account.id || m.folder != Folder.INBOX.name) return@mapNotNull null
-                if (!plan.manualSenderArchive && (!AutoCleaner.shouldClean(m.toDomain(), policy, now) ||
-                    AutoCleaner.actionFor(m.toDomain().category, policy) != item.action)) return@mapNotNull null
+                if (!plan.manualSenderArchive && !AutoCleaner.shouldExecute(m.toDomain(), policy, now,
+                    item.action, plan.automatic)) return@mapNotNull null
                 recordIntent(account, m, if (item.action == CleanAction.TRASH) A_TRASH else A_ARCHIVE,
-                    if (plan.manualSenderArchive) "SENDER" else "POLICY")
+                    if (plan.manualSenderArchive) "SENDER" else if (plan.automatic) "AUTO" else "MANUAL")
             }
         }
         if (ids.isNotEmpty()) scheduler.scheduleRetry()

@@ -2,6 +2,7 @@ package com.trimail.data.remote.yahoo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 
 /** IMAP identities and contiguous progress, independent of the transport for offline testing. */
@@ -37,6 +38,29 @@ final class YahooUid {
     static String encode(String folder, long validity, long uid) {
         if (folder.trim().isEmpty() || folder.indexOf('|') >= 0) throw new IllegalArgumentException("Invalid Yahoo folder");
         return folder + "|" + checkedUid(validity) + "|" + checkedUid(uid);
+    }
+
+    static String cacheKey(String accountId, String messageId, String remoteId, String legacyRemoteId,
+                           long savedValidity, Map<String, String> keysByRemoteId) {
+        if (messageId != null) return accountId + ":" + messageId;
+        String freshKey = accountId + ":" + remoteId;
+        RemoteId live = parse(remoteId);
+        if (live.validity == 0) return freshKey;
+        // A migrated/moved message may keep its original local key. The exact new
+        // generation/UID proves this is that same message regardless of its old key.
+        String current = keysByRemoteId.get(remoteId);
+        if (current != null && current.startsWith(accountId + ":")) return current;
+        if (legacyRemoteId == null || live.validity != savedValidity) return freshKey;
+        RemoteId legacy = parse(legacyRemoteId);
+        boolean sameFolder = live.folder.equals(legacy.folder)
+            || (live.folder.equalsIgnoreCase("Inbox") && legacy.folder.equalsIgnoreCase("Inbox"));
+        String legacyKey = accountId + ":" + legacyRemoteId;
+        // Never infer a legacy match merely from a coincidentally reused key/UID.
+        if (legacy.validity == 0 && sameFolder && legacy.uid == live.uid &&
+            legacyKey.equals(keysByRemoteId.get(legacyRemoteId))) {
+            return legacyKey;
+        }
+        return freshKey;
     }
 
     static void verifyGeneration(RemoteId id, long current, long saved) {

@@ -9,6 +9,7 @@ import androidx.room.Update
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
+data class RemoteMessageKey(val msgKey: String, val remoteId: String)
 data class KeyTracking(val msgKey: String, val tracking: String?)
 data class RecipientRow(val toList: String, val ccList: String)
 data class SenderRow(val fromName: String, val fromEmail: String, val n: Int)
@@ -68,7 +69,7 @@ private const val LATEST_CONVERSATIONAL = """
 """
 
 private const val NEEDS_REPLY_ELIGIBLE = """
-    m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0
+    m.isOutgoing = 0 AND m.needsReply = 1 AND m.followUpDismissed = 0 AND m.muted = 0
     AND m.dateMillis > :since AND $LATEST_CONVERSATIONAL
 """
 
@@ -373,6 +374,12 @@ abstract class MessageDao {
     @Query("SELECT msgKey FROM messages WHERE accountId = :accountId AND msgKey IN (:keys)")
     abstract suspend fun knownKeys(accountId: String, keys: List<String>): List<String>
 
+    @Query("SELECT msgKey, remoteId FROM messages WHERE accountId = :accountId AND remoteId IN (:ids)")
+    abstract suspend fun keysForRemoteIds(accountId: String, ids: List<String>): List<RemoteMessageKey>
+
+    @Query("UPDATE messages SET remoteId = 'invalid:' || remoteId, folder = 'ARCHIVE' WHERE accountId = :accountId AND remoteId LIKE :prefix || '%'")
+    abstract suspend fun quarantineYahooFolder(accountId: String, prefix: String)
+
     @Query("SELECT remoteId FROM messages WHERE accountId = :accountId AND folder = 'INBOX' AND remoteId LIKE 'Inbox|%'")
     abstract suspend fun yahooInboxRemoteIds(accountId: String): List<String>
 
@@ -490,6 +497,9 @@ interface AccountDao {
     @Query("UPDATE accounts SET needsReauth = :needs, lastError = :error WHERE id = :id")
     suspend fun setStatus(id: String, needs: Boolean, error: String?)
 
+    @Query("UPDATE accounts SET gmailHistoryId = NULL, backfillDone = 0 WHERE id = :id")
+    suspend fun resetSyncCursor(id: String)
+
     /** Written by the regular sync; never touches older-mail progress (the background job owns that). */
     @Query(
         """
@@ -546,6 +556,9 @@ interface PendingActionDao {
 
     @Query("UPDATE pending_actions SET attempts = 0 WHERE attempts >= 10")
     suspend fun retryFailed()
+
+    @Query("DELETE FROM pending_actions WHERE attempts >= 10")
+    suspend fun discardFailed()
 
     @Query("UPDATE pending_actions SET attempts = 10 WHERE id = :id")
     suspend fun pause(id: Long)

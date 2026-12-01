@@ -4,6 +4,8 @@ import org.junit.Test;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import static org.junit.Assert.*;
 
@@ -25,6 +27,35 @@ public class YahooUidTest {
         assertThrows(IllegalStateException.class, () -> YahooUid.verifyGeneration(id, 123L, 0L));
         assertThrows(IllegalStateException.class, () -> YahooUid.verifyMessage(id, 42L, null, null));
         assertThrows(IllegalStateException.class, () -> YahooUid.verifyMessage(id, 42L, "<old@example.test>", "<new@example.test>"));
+    }
+
+    @Test public void verifiedLegacyHeaderlessMessageKeepsItsLocalKey() {
+        Map<String, String> cached = Collections.singletonMap("Inbox|42", "mail:Inbox|42");
+        assertEquals("mail:Inbox|42", YahooUid.cacheKey("mail", null, "Inbox|123|42", "Inbox|42", 123L, cached));
+        assertEquals("mail:<known@example.test>",
+            YahooUid.cacheKey("mail", "<known@example.test>", "Inbox|123|42", "Inbox|42", 123L, cached));
+    }
+
+    @Test public void reusedUidOrUnverifiedLegacyKeyNeverOverwritesOldRow() {
+        Map<String, String> cached = Collections.singletonMap("Inbox|42", "mail:Inbox|42");
+        assertEquals("mail:Inbox|124|42", YahooUid.cacheKey("mail", null, "Inbox|124|42", "Inbox|42", 123L, cached));
+        assertEquals("mail:Inbox|123|43", YahooUid.cacheKey("mail", null, "Inbox|123|43", "Inbox|42", 123L, cached));
+        assertEquals("mail:Sent|123|42", YahooUid.cacheKey("mail", null, "Sent|123|42", "Inbox|42", 123L, cached));
+        assertEquals("mail:Inbox|123|42", YahooUid.cacheKey("mail", null, "Inbox|123|42", "Inbox|42", 0L, cached));
+        assertEquals("mail:Inbox|123|42", YahooUid.cacheKey("mail", null, "Inbox|123|42", "Inbox|42", 123L,
+            Collections.singletonMap("Inbox|42", "mail:<unrelated@example.test>")));
+        assertEquals("mail:Inbox|123|42", YahooUid.cacheKey("mail", null, "Inbox|123|42", "Inbox|42", 123L, Collections.emptyMap()));
+    }
+
+    @Test public void reparsingAlreadyMigratedOrMovedHeaderlessMessageDoesNotDuplicateIt() {
+        Map<String, String> cached = new HashMap<>();
+        cached.put("Inbox|123|42", "mail:Inbox|42");
+        assertEquals("mail:Inbox|42", YahooUid.cacheKey("mail", null, "Inbox|123|42", "Inbox|42", 123L, cached));
+        cached.clear();
+        cached.put("Inbox|123|99", "mail:Archive|44");
+        assertEquals("mail:Archive|44", YahooUid.cacheKey("mail", null, "Inbox|123|99", "Inbox|99", 123L, cached));
+        cached.put("Inbox|99", "mail:Inbox|99");
+        assertEquals("mail:Archive|44", YahooUid.cacheKey("mail", null, "Inbox|123|99", "Inbox|99", 123L, cached));
     }
 
     @Test public void missingUidCannotBeReportedAsSuccessfulAction() {

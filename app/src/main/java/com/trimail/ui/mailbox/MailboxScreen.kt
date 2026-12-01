@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -78,6 +80,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -247,7 +250,7 @@ fun MailboxScreen(
             Column(Modifier.fillMaxSize()) {
                 TriageRadar(box, counts, unread.values.sum(), !searching, vm::selectMailbox)
                 if (accounts.isNotEmpty()) {
-                    MailboxSyncBanner(accounts, refreshing, pendingActions, failedActions, retrying, vm::retryFailed) {
+                    MailboxSyncBanner(accounts, refreshing, pendingActions, failedActions, retrying, vm::retryFailed, vm::discardFailed) {
                         onNavigate("accounts")
                     }
                 }
@@ -326,26 +329,56 @@ private fun MailboxSyncBanner(
     failed: Int,
     retrying: Boolean,
     onRetry: () -> Unit,
+    onDiscard: () -> Unit,
     onAccounts: () -> Unit,
 ) {
     val status = mailboxSyncStatus(accounts, refreshing, pending, failed, ::relativeTime)
     val needsAttention = accounts.any { it.needsReauth || it.lastError != null }
-    Row(
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val canManagePaused = status.canRetry && !retrying
+    Column(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(
-            status.text,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (status.warning) MaterialTheme.colorScheme.error else Deck.colors.textMuted,
-            modifier = Modifier.weight(1f),
-        )
-        if (failed > 0) {
-            PillButton("Retry paused", onRetry, color = MaterialTheme.colorScheme.error, enabled = status.canRetry && !retrying)
-        } else if (needsAttention) {
-            PillButton("Accounts", onAccounts, color = MaterialTheme.colorScheme.error)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                status.text,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (status.warning) MaterialTheme.colorScheme.error else Deck.colors.textMuted,
+                modifier = Modifier.weight(1f),
+            )
+            if (needsAttention && failed == 0) {
+                PillButton("Accounts", onAccounts, color = MaterialTheme.colorScheme.error)
+            }
         }
+        if (failed > 0) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                PillButton("Retry paused", onRetry, color = MaterialTheme.colorScheme.error, enabled = canManagePaused)
+                PillButton("Discard paused changes", { confirmDiscard = true }, color = MaterialTheme.colorScheme.error, enabled = canManagePaused)
+            }
+        }
+    }
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Discard paused changes?") },
+            text = {
+                Text("This cancels all paused local actions, not the emails themselves. It does not delete remote email or undo changes already applied on the server. Your mailbox will refresh to show server state.")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = canManagePaused,
+                    onClick = { confirmDiscard = false; onDiscard() },
+                ) { Text("Discard paused changes", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscard = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

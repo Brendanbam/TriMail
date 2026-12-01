@@ -139,6 +139,25 @@ class MailboxViewModel @Inject constructor(
         }
     }
 
+    fun discardFailed() {
+        if (retrying.value || foregroundRefresh.value || coordinator.syncing.value || failedActions.value == 0) return
+        retrying.value = true
+        viewModelScope.launch {
+            try {
+                repo.discardFailedActions()
+                _events.tryEmit("Paused changes discarded; refreshing mailbox")
+                // The repository also schedules a connected sync. Do not duplicate an active one.
+                refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(e.message ?: "Could not discard paused changes")
+            } finally {
+                retrying.value = false
+            }
+        }
+    }
+
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events = _events.asSharedFlow()
 

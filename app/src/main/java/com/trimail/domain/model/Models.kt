@@ -206,7 +206,7 @@ data class CleanHistoryItem(val key: String, val subject: String, val action: Cl
 
 data class CleanItem(val key: String, val accountId: String, val category: Category, val action: CleanAction)
 
-data class CleanPlan(val items: List<CleanItem>, val manualSenderArchive: Boolean = false) {
+data class CleanPlan(val items: List<CleanItem>, val manualSenderArchive: Boolean = false, val automatic: Boolean = false) {
     val size: Int get() = items.size
     val byCategory: Map<Category, Int> get() = items.groupingBy { it.category }.eachCount()
 }

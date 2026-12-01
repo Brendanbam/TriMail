@@ -26,6 +26,8 @@ import com.trimail.domain.model.SwipeAction
 import com.trimail.domain.model.ThemeMode
 import com.trimail.domain.repository.SettingsRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.sync.withLock
+import com.trimail.data.repository.MailStateLock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -35,6 +37,7 @@ import javax.inject.Singleton
 @Singleton
 class SettingsRepositoryImpl @Inject constructor(
     private val store: DataStore<Preferences>,
+    private val stateLock: MailStateLock,
 ) : SettingsRepository {
 
     private object K {
@@ -91,7 +94,7 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun setImageMode(mode: ImageMode) { store.edit { it[K.imageMode] = mode.name } }
     override suspend fun setImapIdle(enabled: Boolean) { store.edit { it[K.idle] = enabled } }
     override suspend fun setNotifyMode(mode: NotifyMode) { store.edit { it[K.notifyMode] = mode.name } }
-    override suspend fun setAutoClean(settings: AutoCleanSettings) {
+    override suspend fun setAutoClean(settings: AutoCleanSettings) = stateLock.mutex.withLock {
         store.edit {
             it[K.acOn] = settings.enabled
             it[K.acPromo] = settings.promoDays
@@ -100,6 +103,7 @@ class SettingsRepositoryImpl @Inject constructor(
             it[K.acRead] = settings.onlyRead
             it[K.acAction] = settings.promoAction.name
         }
+        Unit
     }
     override suspend fun setLastAutoClean(millis: Long) { store.edit { it[K.acLast] = millis } }
 }

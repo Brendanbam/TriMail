@@ -13,6 +13,7 @@ import com.trimail.data.local.AccountEntity
 import com.trimail.data.local.AttachmentEntity
 import com.trimail.data.local.MessageEntity
 import com.trimail.data.remote.Addresses
+import com.trimail.data.remote.CleanupProtectedException
 import com.trimail.data.remote.Keys
 import com.trimail.data.remote.KnownIds
 import com.trimail.data.remote.MailProvider
@@ -441,38 +442,36 @@ class GmailProvider @Inject constructor(
         if (read) modify(account, msg.remoteId, emptyList(), listOf("UNREAD"))
         else modify(account, msg.remoteId, listOf("UNREAD"), emptyList())
 
-    override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? {
-        modify(account, msg.remoteId, emptyList(), listOf("INBOX"))
+    private suspend fun moveFromCurrentFolder(account: AccountEntity, msg: MessageEntity, target: Folder): String? {
+        withToken(account) { token ->
+            // The local folder is optimistic and may reflect an earlier failed intent.
+            val current = getMessage(token, msg.remoteId, "minimal")
+                ?: throw IOException("Gmail message no longer exists")
+            applyGmailFolderIntent(
+                current.labelSet(), target,
+                untrash = { api.post(token, "/messages/${msg.remoteId}/untrash"); Unit },
+                modify = { add, remove -> modifyLabels(token, msg.remoteId, add, remove) },
+            )
+        }
         return null
     }
 
-    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? {
-        // Same as Gmail's "Report spam": also teaches Gmail's filter about this sender.
-        modify(account, msg.remoteId, listOf("SPAM"), listOf("INBOX"))
-        return null
-    }
+    override suspend fun archive(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.ARCHIVE)
 
-    override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? {
-        modify(account, msg.remoteId, listOf("INBOX"), listOf("SPAM"))
-        return null
-    }
+    override suspend fun spam(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.SPAM)
+
+    override suspend fun notSpam(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.INBOX)
 
     override suspend fun trash(account: AccountEntity, msg: MessageEntity): String? {
         withToken(account) { token -> api.post(token, "/messages/${msg.remoteId}/trash") }
         return null
     }
 
-    override suspend fun restore(account: AccountEntity, msg: MessageEntity): String? {
-        withToken(account) { token ->
-            // Local folder is already optimistic INBOX. Inspect the server state instead.
-            // If untrash succeeded but the label update failed, the operation is safe to retry.
-            val current = getMessage(token, msg.remoteId, "minimal")
-                ?: throw IOException("Gmail message no longer exists")
-            if ("TRASH" in current.labelSet()) api.post(token, "/messages/${msg.remoteId}/untrash")
-            modifyLabels(token, msg.remoteId, listOf("INBOX"), listOf("SPAM"))
-        }
-        return null
-    }
+    override suspend fun restore(account: AccountEntity, msg: MessageEntity): String? =
+        moveFromCurrentFolder(account, msg, Folder.INBOX)
 
     override suspend fun send(account: AccountEntity, draft: Draft, original: MessageEntity?): RawMail {
         val built = MimeComposer.build(Session.getInstance(Properties()), account.email, account.displayName, draft, original)
@@ -530,6 +529,18 @@ class GmailProvider @Inject constructor(
         withToken(account) { token ->
             val labels = getMessage(token, msg.remoteId, "minimal")?.labelSet() ?: return@withToken false
             gmailCleanupAllowed(labels, requireRead)
+        }
+
+    override suspend fun cleanOne(account: AccountEntity, msg: MessageEntity, trash: Boolean, requireRead: Boolean): String? =
+        withToken(account) { token ->
+            val labels = getMessage(token, msg.remoteId, "minimal")?.labelSet()
+                ?: throw CleanupProtectedException()
+            if (!gmailCleanupAllowed(labels, requireRead)) throw CleanupProtectedException()
+            // Cleanup is not an explicit folder move. Never untrash or remove SPAM, even if
+            // another client moves the message between the eligibility check and this request.
+            if (trash) api.post(token, "/messages/${msg.remoteId}/trash")
+            else modifyLabels(token, msg.remoteId, emptyList(), listOf("INBOX"))
+            null
         }
 
     override suspend fun cleanMany(account: AccountEntity, msgs: List<MessageEntity>, trash: Boolean): Map<String, String?> {

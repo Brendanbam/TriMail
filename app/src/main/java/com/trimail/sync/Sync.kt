@@ -138,7 +138,7 @@ class SyncCoordinator @Inject constructor(
         if (!s.autoClean.enabled) return
         val now = System.currentTimeMillis()
         if (now - s.lastAutoClean < 20L * 60 * 60 * 1000) return
-        val plan = repo.planAutoClean(s.autoClean)
+        val plan = repo.planAutoClean(s.autoClean).copy(automatic = true)
         val cleaned = repo.executeAutoClean(plan)
         settings.setLastAutoClean(now)
         // A tidy-up summary isn't worth interrupting for in "Important only" mode.
@@ -156,10 +156,9 @@ class SyncCoordinator @Inject constructor(
     }
 
     /** Manual "Clean now" from the Auto-Clean screen. */
-    suspend fun cleanNow(): Int = mutex.withLock {
+    suspend fun cleanNow(confirmedPlan: com.trimail.domain.model.CleanPlan): Int = mutex.withLock {
         runLocked(autoClean = false)
-        val s = settings.current()
-        val n = repo.executeAutoClean(repo.planAutoClean(s.autoClean))
+        val n = repo.executeAutoClean(confirmedPlan)
         settings.setLastAutoClean(System.currentTimeMillis())
         n
     }

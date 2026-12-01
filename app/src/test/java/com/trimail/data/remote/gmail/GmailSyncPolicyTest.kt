@@ -145,6 +145,72 @@ class GmailSyncPolicyTest {
         }
     }
 
+    @Test fun archiveSupersedesFailedRestoreWithoutLeavingTrashOrSpam() = runBlocking {
+        var labels = setOf("TRASH", "SPAM", "UNREAD", "STARRED", "Label_123")
+        val calls = mutableListOf<String>()
+        applyGmailFolderIntent(labels, Folder.ARCHIVE,
+            untrash = {
+                calls += "untrash"
+                // Gmail may restore the message to INBOX when untrashing.
+                labels = labels - "TRASH" + "INBOX"
+            },
+            modify = { add, remove ->
+                calls += "modify"
+                labels = (labels + add) - remove.toSet()
+            },
+        )
+        assertEquals(listOf("untrash", "modify"), calls)
+        assertEquals(setOf("UNREAD", "STARRED", "Label_123"), labels)
+        assertEquals(Folder.ARCHIVE, gmailFolder(labels))
+    }
+
+    @Test fun spamSupersedesFailedRestoreFromTrashAndPreservesOtherLabels() = runBlocking {
+        var labels = setOf("TRASH", "SENT", "STARRED")
+        applyGmailFolderIntent(labels, Folder.SPAM,
+            untrash = { labels = labels - "TRASH" + "INBOX" },
+            modify = { add, remove -> labels = (labels + add) - remove.toSet() },
+        )
+        assertEquals(setOf("SPAM", "SENT", "STARRED"), labels)
+        assertEquals(Folder.SPAM, gmailFolder(labels))
+    }
+
+    @Test fun restoreFromSpamDoesNotUntrashAndConvergesToInbox() = runBlocking {
+        var labels = setOf("SPAM", "UNREAD", "Label_123")
+        applyGmailFolderIntent(labels, Folder.INBOX,
+            untrash = { fail("A spam message must not be untrashed") },
+            modify = { add, remove -> labels = (labels + add) - remove.toSet() },
+        )
+        assertEquals(setOf("INBOX", "UNREAD", "Label_123"), labels)
+    }
+
+    @Test fun archiveRetryAfterUntrashSucceededAndModifyFailedIsIdempotent() = runBlocking {
+        var labels = setOf("TRASH", "STARRED")
+        try {
+            applyGmailFolderIntent(labels, Folder.ARCHIVE,
+                untrash = { labels = labels - "TRASH" + "INBOX" },
+                modify = { _, _ -> throw IOException("network failed") },
+            )
+            fail("The failed archive must remain queued")
+        } catch (_: IOException) {
+            assertEquals(setOf("STARRED", "INBOX"), labels)
+        }
+        applyGmailFolderIntent(labels, Folder.ARCHIVE,
+            untrash = { fail("A retried archive must not untrash again") },
+            modify = { add, remove -> labels = (labels + add) - remove.toSet() },
+        )
+        assertEquals(setOf("STARRED"), labels)
+    }
+
+    @Test fun archiveNeverClearsGmailSentOrReadAndStarLabels() = runBlocking {
+        var labels = setOf("INBOX", "SENT", "UNREAD", "STARRED")
+        applyGmailFolderIntent(labels, Folder.ARCHIVE,
+            untrash = { fail("An inbox message must not be untrashed") },
+            modify = { add, remove -> labels = (labels + add) - remove.toSet() },
+        )
+        assertEquals(setOf("SENT", "UNREAD", "STARRED"), labels)
+        assertEquals(Folder.SENT, gmailFolder(labels))
+    }
+
     @Test fun cleanupFailsClosedWhenLabelsChangedOnServer() {
         assertTrue(gmailCleanupAllowed(setOf("INBOX"), requireRead = true))
         assertTrue(gmailCleanupAllowed(setOf("INBOX", "UNREAD"), requireRead = false))

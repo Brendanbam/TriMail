@@ -41,8 +41,7 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = if (keystorePath != null) signingConfigs.getByName("release")
-            else signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -135,4 +134,12 @@ dependencies {
     implementation(libs.glance.appwidget)
 
     testImplementation(libs.junit)
+}
+
+// Never emit a release APK or bundle with an incompatible/debug signing key.
+tasks.matching { it.name == "packageRelease" || it.name == "bundleRelease" }.configureEach {
+    doFirst {
+        check(keystorePath != null && listOf("KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
+            .all { !System.getenv(it).isNullOrBlank() }) { "Release signing credentials are required" }
+    }
 }

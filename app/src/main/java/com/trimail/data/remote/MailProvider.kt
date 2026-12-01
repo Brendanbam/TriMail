@@ -73,6 +73,8 @@ data class SyncResult(
     val yahooInboxWindowMinUid: Long? = null,
 )
 
+class CleanupProtectedException : Exception("Message no longer eligible for cleanup")
+
 enum class FolderMove { TO_INBOX, ARCHIVE_IF_INBOX, TO_TRASH, TO_SPAM, TO_SENT, TO_ARCHIVE }
 
 /** Answers "which of these remote ids do we already have?" so providers skip re-downloading them. */
@@ -80,6 +82,8 @@ fun interface KnownIds {
     suspend fun of(remoteIds: List<String>): Set<String>
     suspend fun all(): List<String> = emptyList()
     suspend fun messageKeys(keys: List<String>): Set<String> = emptySet()
+    suspend fun remoteIdsForKeys(keys: List<String>): Map<String, String> = emptyMap()
+    suspend fun keysForRemoteIds(ids: List<String>): Map<String, String> = emptyMap()
 }
 
 interface MailProvider {
@@ -105,6 +109,10 @@ interface MailProvider {
 
     /** Verify current server protection flags immediately before automatic cleanup. */
     suspend fun canClean(account: AccountEntity, msg: MessageEntity, requireRead: Boolean): Boolean = false
+    suspend fun cleanOne(account: AccountEntity, msg: MessageEntity, trash: Boolean, requireRead: Boolean): String? {
+        if (!canClean(account, msg, requireRead)) throw CleanupProtectedException()
+        return if (trash) trash(account, msg) else archive(account, msg)
+    }
 
     /**
      * Archives (or trashes) many messages in one go. Returns msgKey -> new remote id

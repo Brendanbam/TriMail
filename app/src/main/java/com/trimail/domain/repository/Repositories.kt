@@ -68,6 +68,7 @@ interface MailRepository {
     fun observePendingActions(): Flow<Int>
     fun observeFailedActions(): Flow<Int>
     suspend fun retryFailedActions()
+    suspend fun discardFailedActions()
 
     // Auto-Clean
     suspend fun planAutoClean(settings: AutoCleanSettings): CleanPlan
