@@ -129,6 +129,15 @@ abstract class MessageDao {
     )
     abstract fun observePinned(accountId: String?): Flow<List<MessageEntity>>
 
+    @Query(
+        """
+        SELECT $LIGHT_COLUMNS FROM messages WHERE important = 1 AND folder NOT IN ('TRASH', 'SPAM')
+          AND (:accountId IS NULL OR accountId = :accountId)
+        ORDER BY dateMillis DESC, id DESC
+        """
+    )
+    abstract fun observeImportant(accountId: String?): Flow<List<MessageEntity>>
+
     /** Latest conversational messages that are unanswered incoming asks. */
     @Query(
         """
@@ -206,6 +215,9 @@ abstract class MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE pinned = 1 AND folder NOT IN ('TRASH', 'SPAM')")
     abstract fun countPinned(): Flow<Int>
 
+    @Query("SELECT COUNT(*) FROM messages WHERE important = 1 AND folder NOT IN ('TRASH', 'SPAM')")
+    abstract fun countImportant(): Flow<Int>
+
     @Query(
         """
         SELECT COUNT(*) FROM messages m
@@ -268,7 +280,7 @@ abstract class MessageDao {
         """
         SELECT $LIGHT_COLUMNS FROM messages
         WHERE folder = 'INBOX' AND isOutgoing = 0 AND category != 'PRIMARY'
-          AND snoozedUntil IS NULL AND pinned = 0 AND isStarred = 0
+          AND snoozedUntil IS NULL AND pinned = 0 AND isStarred = 0 AND important = 0
           AND dateMillis < :olderThan
         ORDER BY dateMillis ASC LIMIT 2000
         """
@@ -314,7 +326,7 @@ abstract class MessageDao {
 
     /**
      * Inserts or refreshes a message from the server while keeping purely local state
-     * (snooze, pin, mute, user category overrides, dismissals). Returns true when new.
+     * (snooze, pin, importance, mute, user category overrides, dismissals). Returns true when new.
      */
     @Transaction
     open suspend fun upsertMerging(incoming: MessageEntity): Boolean {
@@ -330,6 +342,7 @@ abstract class MessageDao {
                 categoryLocked = e.categoryLocked,
                 snoozedUntil = e.snoozedUntil,
                 pinned = e.pinned || incoming.pinned,
+                important = e.important,
                 muted = e.muted || incoming.muted,
                 labels = (e.labels.split(',') + incoming.labels.split(','))
                     .map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","),
@@ -422,6 +435,9 @@ abstract class MessageDao {
 
     @Query("UPDATE messages SET pinned = :pinned WHERE msgKey = :key")
     abstract suspend fun setPinned(key: String, pinned: Boolean)
+
+    @Query("UPDATE messages SET important = :important WHERE msgKey = :key")
+    abstract suspend fun setImportant(key: String, important: Boolean): Int
 
     @Query("UPDATE messages SET category = :category, categoryLocked = 1 WHERE msgKey = :key")
     abstract suspend fun setCategory(key: String, category: String)

@@ -48,6 +48,8 @@ import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Event
@@ -126,6 +128,7 @@ import com.trimail.ui.components.SnoozeDialog
 import com.trimail.ui.components.StatusPill
 import com.trimail.ui.components.fullTime
 import com.trimail.ui.mailbox.ComposeNav
+import com.trimail.ui.theme.readableOn
 import com.trimail.ui.theme.AccountBadge
 import com.trimail.ui.theme.AccountColors
 import com.trimail.ui.theme.Deck
@@ -284,6 +287,14 @@ class ThreadViewModel @Inject constructor(
     }
     fun trash(expectedKey: String?) = act(expectedKey, "Moved to Trash", true) { repo.trash(it) }
     fun markUnread(expectedKey: String?) = act(expectedKey, "Marked unread", true) { repo.setRead(it, false) }
+    fun setImportant(expectedKey: String?, msgKey: String, important: Boolean) {
+        if (!isVisibleMessage(msgKey)) return
+        runUiAction(expectedKey) { k ->
+            repo.setImportant(msgKey, important)
+            emitFor(k, ThreadEvent.Message(if (important) "Marked important" else "Removed important flag"))
+        }
+    }
+
     fun togglePin(expectedKey: String?) = act(expectedKey, null, false) { repo.setPinned(it, lookup.value.message?.pinned != true) }
     fun snooze(expectedKey: String?, until: Long) = act(expectedKey, "Snoozed", true) { repo.snooze(it, until) }
     fun move(expectedKey: String?, target: MoveTarget) = act(expectedKey, "Moved", target !is MoveTarget.ToCategory) { repo.move(it, target) }
@@ -426,6 +437,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                 ThreadActionBar(
                     embedded = embedded,
                     pinned = head?.pinned == true,
+                    important = head?.important == true,
                     enabled = actionsEnabled,
                     busy = busy,
                     onBack = onBack,
@@ -436,6 +448,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                     onSnooze = { showSnooze = true },
                     onUnread = { vm.markUnread(head?.key) },
                     onPin = { vm.togglePin(head?.key) },
+                    onImportant = { head?.let { vm.setImportant(it.key, it.key, !it.important) } },
                     onMove = { showMove = true },
                     onSpam = {
                         confirmation = ThreadConfirmation(head?.key, "Report spam?", "Report the incoming mail in this conversation as spam.", "Report spam") { vm.reportSpam(head?.key) }
@@ -535,6 +548,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             AccountBadge(account)
                             CategoryChip(head.category)
+                            if (head.important) StatusPill("Important", Color(0xFFF59E0B), Icons.Default.Flag)
                             if (head.needsReply && !head.followUpDismissed) StatusPill("Needs reply", Color(0xFFF59E0B))
                             head.labels.forEach { LabelChip(it) }
                             StatusPill("${thread.size} message${if (thread.size == 1) "" else "s"}", deck.textMuted)
@@ -644,6 +658,7 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                         onShowImages = { vm.allowImages(m.key) },
                         onAttachment = vm::openAttachment,
                         onResumeFollowUp = { vm.resumeFollowUp(m.key) },
+                        onImportant = { vm.setImportant(head.key, m.key, !m.important) },
                     )
                 }
             }
@@ -663,6 +678,7 @@ private data class ThreadConfirmation(
 private fun ThreadActionBar(
     embedded: Boolean,
     pinned: Boolean,
+    important: Boolean,
     enabled: Boolean,
     busy: Boolean,
     onBack: (() -> Unit)?,
@@ -671,6 +687,7 @@ private fun ThreadActionBar(
     onSnooze: () -> Unit,
     onUnread: () -> Unit,
     onPin: () -> Unit,
+    onImportant: () -> Unit,
     onMove: () -> Unit,
     onSpam: () -> Unit,
     onBlock: () -> Unit,
@@ -734,6 +751,11 @@ private fun ThreadActionBar(
                             onClick = { menu = false; onUnread() },
                         )
                     }
+                    DropdownMenuItem(
+                        text = { Text(if (important) "Remove important flag" else "Mark as important") },
+                        leadingIcon = { Icon(if (important) Icons.Default.Flag else Icons.Outlined.Flag, null) },
+                        onClick = { menu = false; onImportant() },
+                    )
                     DropdownMenuItem(
                         text = { Text(if (pinned) "Unpin" else "Pin") },
                         leadingIcon = { Icon(Icons.Default.PushPin, null) },
@@ -806,6 +828,7 @@ private fun MessageCard(
     onShowImages: () -> Unit,
     onAttachment: (Attachment) -> Unit,
     onResumeFollowUp: () -> Unit,
+    onImportant: () -> Unit,
 ) {
     var expanded by rememberSaveable(m.key) { mutableStateOf(initiallyExpanded) }
     var showMessageMenu by remember(m.key) { mutableStateOf(false) }
@@ -845,10 +868,16 @@ private fun MessageCard(
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = deck.textMuted)
-            if (m.followUpDismissed) Box {
+            if (m.important) Icon(Icons.Default.Flag, "Important", Modifier.size(18.dp), tint = Color(0xFFF59E0B).readableOn(if (deck.isDark) deck.elevated else deck.card))
+            Box {
                 DeckIconButton(Icons.Default.MoreVert, "Message actions", { showMessageMenu = true }, enabled = actionsEnabled)
                 DropdownMenu(expanded = showMessageMenu && actionsEnabled, onDismissRequest = { showMessageMenu = false }) {
                     DropdownMenuItem(
+                        text = { Text(if (m.important) "Remove important flag" else "Mark as important") },
+                        leadingIcon = { Icon(if (m.important) Icons.Default.Flag else Icons.Outlined.Flag, null) },
+                        onClick = { showMessageMenu = false; onImportant() },
+                    )
+                    if (m.followUpDismissed) DropdownMenuItem(
                         text = { Text("Resume follow-up") },
                         onClick = { showMessageMenu = false; onResumeFollowUp() },
                     )

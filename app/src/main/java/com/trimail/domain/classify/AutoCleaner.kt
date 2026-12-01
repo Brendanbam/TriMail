@@ -10,7 +10,7 @@ import com.trimail.domain.model.Folder
 
 /**
  * Decides which inbox messages Auto-Clean may tidy. Conservative by design:
- * Primary mail, pinned, starred, snoozed, labelled and Needs-Reply messages are never touched,
+ * Primary mail, important, pinned, starred, snoozed, labelled and Needs-Reply messages are never touched,
  * and by default only mail you've already read is cleaned.
  */
 object AutoCleaner {
@@ -33,7 +33,7 @@ object AutoCleaner {
 
     fun shouldClean(m: EmailMessage, s: AutoCleanSettings, now: Long): Boolean {
         if (m.folder != Folder.INBOX || m.isOutgoing) return false
-        if (m.pinned || m.isStarred || m.snoozedUntil != null || m.needsReply) return false
+        if (m.important || m.pinned || m.isStarred || m.snoozedUntil != null || m.needsReply) return false
         if (m.labels.isNotEmpty()) return false
         if (s.onlyRead && !m.isRead) return false
         val days = daysFor(m.category, s) ?: return false

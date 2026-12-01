@@ -36,7 +36,7 @@ class SchemaUpgradeTest(unittest.TestCase):
             values[names.index(k)] = value
         old.execute('INSERT INTO messages ('+','.join(names)+') VALUES ('+','.join('?' for _ in names)+')',values)
         old.execute("INSERT INTO pending_actions(accountId,msgKey,action,createdAt,attempts) VALUES ('acct','msg','TRASH',1,2)")
-        migration = DB_SOURCE.read_text().split('val MIGRATION_3_4 =',1)[1].split('val ALL_MIGRATIONS')[0]
+        migration = DB_SOURCE.read_text().split('val MIGRATION_3_4 =',1)[1].split('val MIGRATION_4_5')[0]
         for sql in re.findall(r'db.execSQL\("([^"]+)"\)', migration):
             old.execute(sql)
         for entity in schema['entities']:

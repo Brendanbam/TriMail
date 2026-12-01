@@ -88,14 +88,14 @@ class MailboxViewModel @Inject constructor(
     }
 
     fun selectDeck(value: DeckMode) {
-        if (box.value == Mailbox.NEEDS_REPLY || box.value == Mailbox.WAITING_ON || query.value.isNotBlank()) {
+        if (box.value in setOf(Mailbox.NEEDS_REPLY, Mailbox.WAITING_ON, Mailbox.IMPORTANT) || query.value.isNotBlank()) {
             selectMailbox(Mailbox.INBOX)
         }
         if (mode.value != value) clearSelection()
         mode.value = value
     }
 
-    enum class Bulk(val done: String) { READ("Marked read"), UNREAD("Marked unread"), ARCHIVE("Archived"), TRASH("Moved to Trash"), SPAM("Reported as spam"), NOT_SPAM("Moved to inbox"), RESTORE("Restored to inbox") }
+    enum class Bulk(val done: String) { READ("Marked read"), UNREAD("Marked unread"), ARCHIVE("Archived"), TRASH("Moved to Trash"), SPAM("Reported as spam"), NOT_SPAM("Moved to inbox"), RESTORE("Restored to inbox"), IMPORTANT("Marked important"), NOT_IMPORTANT("Removed important flag") }
 
     fun bulk(action: Bulk) {
         val keys = selection.value.toList()
@@ -112,11 +112,18 @@ class MailboxViewModel @Inject constructor(
                     Bulk.SPAM -> repo.reportSpam(k)
                     Bulk.NOT_SPAM -> repo.notSpam(k)
                     Bulk.RESTORE -> repo.restore(k)
+                    Bulk.IMPORTANT -> repo.setImportant(k, true)
+                    Bulk.NOT_IMPORTANT -> repo.setImportant(k, false)
                 }
             }.onSuccess { ok++ }
             val suffix = if (ok < keys.size) " · ${keys.size - ok} failed" else ""
             _events.tryEmit("${action.done}: $ok conversation${if (ok == 1) "" else "s"}$suffix")
         }
+    }
+
+    fun setImportant(key: String, important: Boolean) {
+        if (selection.value.isNotEmpty()) return
+        launch(if (important) "Marked important" else "Removed important flag") { repo.setImportant(key, important) }
     }
 
     fun notSpam(key: String) = launch("Moved to inbox — not spam") { repo.notSpam(key) }

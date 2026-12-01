@@ -53,12 +53,15 @@ import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -94,6 +97,7 @@ import com.trimail.ui.theme.AccountBadge
 import com.trimail.ui.theme.AccountColors
 import com.trimail.ui.theme.color
 import com.trimail.ui.theme.contrastInk
+import com.trimail.ui.theme.readableOn
 import java.io.ByteArrayInputStream
 import java.time.Instant
 import java.time.LocalTime
@@ -154,6 +158,7 @@ fun SwipeableMessageRow(
     trailing: (@Composable () -> Unit)? = null,
     checked: Boolean = false,
     onLongClick: (() -> Unit)? = null,
+    onImportant: (() -> Unit)? = null,
 ) {
     val currentSwipe by rememberUpdatedState(onSwipe)
     val left by rememberUpdatedState(swipeLeft)
@@ -190,7 +195,7 @@ fun SwipeableMessageRow(
             }
         },
     ) {
-        MessageRow(message, account, selected, onClick, waiting = waiting, trailing = trailing, checked = checked, onLongClick = onLongClick)
+        MessageRow(message, account, selected, onClick, waiting = waiting, trailing = trailing, checked = checked, onLongClick = onLongClick, onImportant = onImportant)
     }
 }
 
@@ -208,6 +213,7 @@ fun MessageRow(
     trailing: (@Composable () -> Unit)? = null,
     checked: Boolean = false,
     onLongClick: (() -> Unit)? = null,
+    onImportant: (() -> Unit)? = null,
 ) {
     val deck = Deck.colors
     val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
@@ -251,6 +257,18 @@ fun MessageRow(
                 Spacer(Modifier.width(4.dp))
             }
             Text(relativeTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = deck.textMuted)
+            if (onImportant != null) {
+                IconButton(onClick = onImportant, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        if (m.important) Icons.Default.Flag else Icons.Outlined.Flag,
+                        if (m.important) "Remove important flag" else "Mark as important",
+                        tint = if (m.important) Color(0xFFF59E0B).readableOn(bg) else deck.textMuted,
+                    )
+                }
+            } else if (m.important) {
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.Default.Flag, "Important", Modifier.size(18.dp), tint = Color(0xFFF59E0B).readableOn(bg))
+            }
         }
         Spacer(Modifier.height(4.dp))
         Text(

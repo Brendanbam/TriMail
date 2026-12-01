@@ -309,7 +309,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                         )
                     }
                     Text(
-                        "Scheduled or manual policy cleaning protects Primary mail and mail that is pinned, starred, snoozed, labelled, or needs your reply. " +
+                        "Scheduled or manual policy cleaning protects Primary mail and mail that is marked Important, pinned, starred, snoozed, labelled, or needs your reply. " +
                             "Receipts with a tracking number are kept for at least 14 days. Receipts and bills are only ever archived.",
                         style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 12.dp),
                     )
