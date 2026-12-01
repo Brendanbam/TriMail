@@ -563,8 +563,8 @@ interface PendingActionDao {
     @Query("UPDATE pending_actions SET attempts = 10 WHERE id = :id")
     suspend fun pause(id: Long)
 
-    @Query("UPDATE pending_actions SET expectedRemoteId = :new WHERE msgKey = :key AND expectedRemoteId = :old")
-    suspend fun retarget(key: String, old: String, new: String)
+    @Query("UPDATE pending_actions SET expectedRemoteId = :newRemoteId WHERE msgKey = :key AND expectedRemoteId = :old")
+    suspend fun retarget(key: String, old: String, newRemoteId: String)
 
     @Insert
     suspend fun insert(a: PendingActionEntity): Long

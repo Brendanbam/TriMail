@@ -44,7 +44,7 @@ class QueueTest(unittest.TestCase):
     def test_successful_move_retargets_only_matching_queued_identity(self):
         self.migrate()
         self.db.execute("UPDATE pending_actions SET expectedRemoteId='Inbox|3|11' WHERE id=2")
-        self.sql('retarget',key='m',old='Inbox|3|11',new='Trash|8|4')
+        self.sql('retarget',key='m',old='Inbox|3|11',newRemoteId='Trash|8|4')
         self.assertEqual(self.db.execute('SELECT expectedRemoteId FROM pending_actions ORDER BY id').fetchall(),[(None,),('Trash|8|4',)])
     def test_remote_star_change_is_account_scoped(self):
         self.db.execute("INSERT INTO messages VALUES(2,'m2','b','Inbox|3|11','Other',0)")
