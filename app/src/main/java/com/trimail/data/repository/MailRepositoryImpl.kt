@@ -214,9 +214,7 @@ class MailRepositoryImpl @Inject constructor(
         SyncSummary(newest.map { (full[it.msgKey] ?: it).toDomain() }, errors)
     }
 
-    private suspend fun syncOne(account: AccountEntity, ruleList: List<SenderRule>) {
-        val p = provider(account)
-        val result = p.sync(account, object : KnownIds {
+    private fun knownIds(account: AccountEntity): KnownIds = object : KnownIds {
             override suspend fun of(remoteIds: List<String>) =
                 remoteIds.chunked(500).flatMapTo(HashSet()) { messages.existingRemoteIds(account.id, it) }
             override suspend fun all() = messages.allRemoteIds(account.id)
@@ -229,7 +227,10 @@ class MailRepositoryImpl @Inject constructor(
                 ids.chunked(500).flatMap { messages.keysForRemoteIds(account.id, it) }
                     .groupBy { it.remoteId }.filterValues { it.size == 1 }
                     .mapValues { it.value.single().msgKey }
-        })
+    }
+
+    private suspend fun syncOne(account: AccountEntity, ruleList: List<SenderRule>) {
+        val result = provider(account).sync(account, knownIds(account))
         val remoteArchive = mutableListOf<MessageEntity>()
         val remoteRead = mutableListOf<MessageEntity>()
         val remoteSpam = mutableListOf<MessageEntity>()
@@ -296,7 +297,7 @@ class MailRepositoryImpl @Inject constructor(
         var added = 0
         for (account in accounts.getAll()) {
             if (account.backfillDone || account.needsReauth) continue
-            val r = try { provider(account).backfill(account) } catch (e: CancellationException) { throw e }
+            val r = try { provider(account).backfill(account, knownIds(account)) } catch (e: CancellationException) { throw e }
             catch (e: Exception) { accounts.setStatus(account.id, e is ReauthRequiredException, e.message?.take(200)); null } ?: continue
             db.withTransaction {
                 // Older mail is stored quietly: never notified, rules applied locally only.

@@ -215,7 +215,7 @@ class GmailProvider @Inject constructor(
     }
 
     /** One page of older inbox mail; runs from the background worker so refresh stays fast. */
-    override suspend fun backfill(account: AccountEntity): SyncResult? {
+    override suspend fun backfill(account: AccountEntity, known: KnownIds): SyncResult? {
         if (account.gmailHistoryId == null || account.backfillDone) return null
         return withToken(account) { token ->
             if (account.backfillCount >= BACKFILL_LIMIT) return@withToken SyncResult(emptyList(), account.copy(backfillDone = true), initial = false)

@@ -511,7 +511,7 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
     }
 
     /** One batch of older inbox mail (newest first), on its own connection, from the background worker. */
-    override suspend fun backfill(account: AccountEntity): SyncResult? {
+    override suspend fun backfill(account: AccountEntity, known: KnownIds): SyncResult? {
         if (account.yahooInboxValidity == 0L || account.backfillDone) return null
         return withContext(Dispatchers.IO) {
             withStore(account) { store ->
@@ -535,8 +535,9 @@ class YahooImapProvider @Inject constructor(private val secure: SecureStore) : M
                     if (range.isNotEmpty()) inbox.fetch(range, fullFetchProfile())
                     val byUid = messagesByUid(inbox, range)
                     val take = byUid.keys.sortedDescending().take(minOf(BACKFILL_PAGE, BACKFILL_LIMIT - account.backfillCount))
+                    val cache = cachedKeys(account, inbox, validity, take, known)
                     val progress = YahooUid.consumePrefix(low, take, false) { uid ->
-                        parse(account, inbox, byUid.getValue(uid), Folder.INBOX, validity, uid)
+                        parse(account, inbox, byUid.getValue(uid), Folder.INBOX, validity, uid, cache)
                     }
                     // A fully scanned empty UID range can be skipped; a failed parse cannot.
                     val newLow = if (take.isEmpty()) start else progress.cursor

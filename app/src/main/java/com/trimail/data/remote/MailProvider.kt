@@ -105,7 +105,7 @@ interface MailProvider {
      * Downloads one batch of older inbox mail (runs in the background, never on pull-to-refresh).
      * Returns null when there is nothing left to do.
      */
-    suspend fun backfill(account: AccountEntity): SyncResult? = null
+    suspend fun backfill(account: AccountEntity, known: KnownIds = KnownIds { emptySet() }): SyncResult? = null
 
     /** Verify current server protection flags immediately before automatic cleanup. */
     suspend fun canClean(account: AccountEntity, msg: MessageEntity, requireRead: Boolean): Boolean = false
