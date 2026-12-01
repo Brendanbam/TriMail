@@ -91,6 +91,7 @@ class MailboxViewModel @Inject constructor(
         if (box.value == Mailbox.NEEDS_REPLY || box.value == Mailbox.WAITING_ON || query.value.isNotBlank()) {
             selectMailbox(Mailbox.INBOX)
         }
+        if (mode.value != value) clearSelection()
         mode.value = value
     }
 
@@ -232,6 +233,7 @@ class MailboxViewModel @Inject constructor(
     }
 
     fun onSwipe(m: EmailMessage, action: SwipeAction) {
+        if (selection.value.isNotEmpty() || action == SwipeAction.NONE) return
         when (action) {
             SwipeAction.ARCHIVE -> launch("Archived") { repo.archive(m.key) }
             SwipeAction.DELETE -> launch("Moved to Trash") { repo.trash(m.key) }

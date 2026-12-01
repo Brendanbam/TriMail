@@ -1,6 +1,8 @@
 package com.trimail.ui.mailbox
 
 import com.trimail.domain.model.MailAccount
+import com.trimail.domain.model.Category
+import com.trimail.domain.model.EmailMessage
 
 /** Mirrors the bound in MessageDao.search; hitting the limit is never presented as a total. */
 private const val SEARCH_LIMIT = 300
@@ -43,3 +45,7 @@ internal fun mailboxSyncStatus(
     }
     return MailboxSyncStatus(parts.joinToString(" · "), signin > 0 || syncErrors > 0 || failed > 0, failed > 0 && !refreshing)
 }
+
+/** Select only conversations in the visible stream/bucket, never another account or hidden category. */
+internal fun visibleSelectionKeys(messages: List<EmailMessage>, streamAccount: String?, bucket: Category?): List<String> =
+    messages.filter { (streamAccount == null || it.accountId == streamAccount) && (bucket == null || it.category == bucket) }.map { it.key }

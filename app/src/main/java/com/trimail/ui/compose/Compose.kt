@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -29,6 +30,15 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -111,6 +121,7 @@ data class ComposeState(
     val sending: Boolean = false,
     val countdown: Int? = null,
     val error: String? = null,
+    val loadError: String? = null,
     val storageError: String? = null,
     val done: Boolean = false,
     val ready: Boolean = false,
@@ -137,9 +148,14 @@ class ComposeViewModel @Inject constructor(
     private var sendJob: Job? = null
     private var suggestJob: Job? = null
     private var activeDraftId: String? = null
+    private var loadJob: Job? = null
 
-    init {
-        viewModelScope.launch {
+    init { openComposer() }
+
+    fun openComposer() {
+        if (state.value.ready || state.value.done || state.value.locked || loadJob?.isActive == true) return
+        state.update { it.copy(loadError = null) }
+        loadJob = viewModelScope.launch {
             try {
                 val accounts = accountRepo.getAccounts()
                 val saved = withContext(Dispatchers.IO) { store.list() }
@@ -158,7 +174,7 @@ class ComposeViewModel @Inject constructor(
                 )
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                state.update { it.copy(error = e.message ?: "Couldn't open composer") }
+                state.update { it.copy(loadError = e.message ?: "Couldn't open composer") }
             }
         }
     }
@@ -549,6 +565,7 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
     val snackbar = remember { SnackbarHostState() }
     var body by remember(d.id, s.ready) { mutableStateOf(TextFieldValue(d.body, TextRange(d.body.length))) }
     var showSaved by remember { mutableStateOf(false) }
+    var showFullQuote by remember(d.id) { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
     var confirmRetry by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { vm.addFiles(it) }
@@ -609,183 +626,231 @@ fun ComposeScreen(onDone: () -> Unit, vm: ComposeViewModel = hiltViewModel()) {
     )
 
     Scaffold(
+        modifier = Modifier.imePadding(),
         containerColor = deck.background,
         topBar = {
-            Row(
-                Modifier.fillMaxWidth().background(deck.background).statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                DeckIconButton(Icons.Default.Close, "Save and close", vm::close,
-                    tint = if (s.locked) deck.textMuted else null)
-                Text(
-                    if (d.replyKey != null && !d.isForward) "Reply" else if (d.isForward) "Forward" else "New message",
-                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f),
+            Column(Modifier.fillMaxWidth().background(deck.background).statusBarsPadding()) {
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    val compact = maxWidth < 300.dp
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DeckIconButton(Icons.Default.Close, "Save and close", vm::close, enabled = !s.locked)
+                        Text(
+                            if (d.replyKey != null && !d.isForward) "Reply" else if (d.isForward) "Forward" else if (compact) "New" else "New message",
+                            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!s.locked && s.ready) DeckIconButton(Icons.Default.AttachFile, "Attach", { picker.launch("*/*") }, enabled = editable)
+                        if (s.countdown != null) {
+                            PillButton("Undo · ${s.countdown}", vm::undoSend, icon = Icons.AutoMirrored.Filled.Undo, color = Color(0xFFF59E0B), filled = true)
+                        } else if (s.sending || s.busy) {
+                            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) }
+                        } else if (compact) {
+                            DeckIconButton(Icons.AutoMirrored.Filled.Send, "Send", vm::send, tint = accent, enabled = editable)
+                        } else {
+                            PillButton("Send", vm::send, icon = Icons.AutoMirrored.Filled.Send, color = accent, filled = true, enabled = editable)
+                        }
+                    }
+                }
+                val status = when {
+                    s.countdown != null -> "Message queued · Undo to return to editing"
+                    s.sending -> "Preparing or sending message…"
+                    s.busy -> "Working on your draft…"
+                    else -> null
+                }
+                if (status != null) Text(
+                    status, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
                 )
-                IconButton(onClick = { picker.launch("*/*") }, enabled = editable,
-                    modifier = Modifier.size(40.dp).clip(Deck.pillShape).background(deck.elevated).border(1.dp, deck.border, Deck.pillShape)) {
-                    Icon(Icons.Default.AttachFile, "Attach")
-                }
-                if (s.countdown != null) {
-                    PillButton("Undo · ${s.countdown}", vm::undoSend, icon = Icons.AutoMirrored.Filled.Undo, color = Color(0xFFF59E0B), filled = true)
-                } else if (s.sending || s.busy) {
-                    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) }
-                } else {
-                    PillButton("Send", vm::send, icon = Icons.AutoMirrored.Filled.Send, color = accent, filled = true, enabled = editable)
-                }
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        Column(
-            Modifier.padding(padding).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (!s.ready) {
-                Text("Opening composer…", color = deck.textMuted)
-            } else {
-                if (s.savedDrafts.isNotEmpty() || s.unreadableDrafts > 0) {
+        Box(Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            Column(
+                Modifier.widthIn(max = 840.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (!s.ready) {
+                    DeckCard(modifier = Modifier.fillMaxWidth()) {
+                        if (s.loadError == null) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                Text("Opening composer…", color = deck.textMuted)
+                            }
+                        } else {
+                            Text("Couldn't open composer", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                            Text(s.loadError.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
+                            PillButton("Retry opening", vm::openComposer, color = accent, enabled = !s.locked)
+                        }
+                    }
+                } else {
+                    if (s.savedDrafts.isNotEmpty() || s.unreadableDrafts > 0) {
+                        DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 12.dp) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Saved drafts (${s.savedDrafts.size})", fontWeight = FontWeight.Bold)
+                                    Text("Stored on this device only", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                                }
+                                if (s.savedDrafts.isNotEmpty()) {
+                                    PillButton(if (showSaved) "Hide" else "Open", { showSaved = !showSaved }, color = accent, enabled = !s.locked)
+                                }
+                            }
+                            if (s.unreadableDrafts > 0) {
+                                Text("${s.unreadableDrafts} saved draft(s) couldn't be read; their files have been retained.",
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                            if (showSaved) s.savedDrafts.forEach { saved ->
+                                HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                                Column(
+                                    Modifier.fillMaxWidth().clip(Deck.cardShape).clickable(enabled = !s.locked) {
+                                        showSaved = false; vm.openDraft(saved.id)
+                                    }.padding(vertical = 8.dp)
+                                ) {
+                                    Text(saved.subject.ifBlank { "(No subject)" }, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(saved.to.ifBlank { saved.bcc.ifBlank { saved.cc } }.ifBlank { "No recipient" },
+                                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(if (saved.deliveryUncertain) "Delivery not confirmed · Check Sent" else fullTime(saved.updatedAt),
+                                        color = if (saved.deliveryUncertain) MaterialTheme.colorScheme.error else deck.textMuted,
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                    if (s.storageError != null) {
+                        Text(s.storageError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (d.deliveryUncertain) {
+                        DeckCard(modifier = Modifier.fillMaxWidth(), tint = Color(0xFFF59E0B), contentPadding = 12.dp) {
+                            Text("Delivery not confirmed", fontWeight = FontWeight.Bold)
+                            Text("Do not resend until you've checked Sent on the sending account. Close to keep this draft.",
+                                style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(8.dp))
+                            PillButton("Check Sent · Unlock", { confirmRetry = true }, color = Color(0xFFF59E0B), enabled = !s.locked)
+                        }
+                    }
                     DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 12.dp) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Saved drafts (${s.savedDrafts.size})", fontWeight = FontWeight.Bold)
-                                Text("Stored on this device only", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
-                            }
-                            if (s.savedDrafts.isNotEmpty()) {
-                                PillButton(if (showSaved) "Hide" else "Open", { showSaved = !showSaved }, color = accent, enabled = !s.locked)
-                            }
-                        }
-                        if (s.unreadableDrafts > 0) {
-                            Text("${s.unreadableDrafts} saved draft(s) couldn't be read; their files have been retained.",
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        }
-                        if (showSaved) s.savedDrafts.forEach { saved ->
-                            HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                            Column(
-                                Modifier.fillMaxWidth().clip(Deck.cardShape).clickable(enabled = !s.locked) {
-                                    showSaved = false; vm.openDraft(saved.id)
-                                }.padding(vertical = 8.dp)
-                            ) {
-                                Text(saved.subject.ifBlank { "(No subject)" }, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text(saved.to.ifBlank { saved.bcc.ifBlank { saved.cc } }.ifBlank { "No recipient" },
-                                    style = MaterialTheme.typography.bodySmall, color = deck.textMuted, maxLines = 1)
-                                Text(if (saved.deliveryUncertain) "Delivery not confirmed · Check Sent" else fullTime(saved.updatedAt),
-                                    color = if (saved.deliveryUncertain) MaterialTheme.colorScheme.error else deck.textMuted,
-                                    style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-                if (s.storageError != null) {
-                    Text(s.storageError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                if (d.deliveryUncertain) {
-                    DeckCard(modifier = Modifier.fillMaxWidth(), tint = Color(0xFFF59E0B), contentPadding = 12.dp) {
-                        Text("Delivery not confirmed", fontWeight = FontWeight.Bold)
-                        Text("Do not resend until you've checked Sent on the sending account. Close to keep this draft.",
-                            style = MaterialTheme.typography.bodySmall)
+                        Text("SEND FROM", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = deck.textMuted)
                         Spacer(Modifier.height(8.dp))
-                        PillButton("Check Sent · Unlock", { confirmRetry = true }, color = Color(0xFFF59E0B), enabled = !s.locked)
-                    }
-                }
-                DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 12.dp) {
-                    Text("SEND FROM", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = deck.textMuted)
-                    Spacer(Modifier.height(8.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        s.accounts.forEach { a ->
-                            PillButton(a.label, { vm.edit { it.copy(fromId = a.id) } }, color = AccountColors.of(a.colorIndex), filled = a.id == d.fromId, enabled = editable)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            s.accounts.forEach { a ->
+                                PillButton(a.label, { vm.edit { it.copy(fromId = a.id) } }, color = AccountColors.of(a.colorIndex), filled = a.id == d.fromId, enabled = editable)
+                            }
+                        }
+                        if (from != null) {
+                            Text(from.email, style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 8.dp))
+                        } else {
+                            Text("Pick an available sending account.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         }
                     }
-                    if (from != null) {
-                        Text(from.email, style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 8.dp))
-                    } else {
-                        Text("Pick an available sending account.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val recipientKeyboard = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
                     OutlinedTextField(
                         value = d.to, onValueChange = { v -> vm.typeRecipients("to", v) }, enabled = editable,
-                        label = { Text("To") }, singleLine = true, modifier = Modifier.weight(1f),
-                        shape = Deck.cardShape, colors = fieldColors,
+                        label = { Text("To") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        shape = Deck.cardShape, colors = fieldColors, keyboardOptions = recipientKeyboard,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    PillButton("Cc/Bcc", { vm.edit { it.copy(showCc = !it.showCc) }; vm.clearSuggestions() }, color = deck.textMuted, filled = false, enabled = editable)
-                }
-                if (editable && s.suggestFor == "to") Suggestions(s.suggestions, vm::pickSuggestion)
-                if (d.showCc || d.cc.isNotBlank() || d.bcc.isNotBlank()) {
+                    if (editable && s.suggestFor == "to") Suggestions(s.suggestions, vm::pickSuggestion)
+                    // Never hide populated Cc/Bcc recipients: the user needs to review them before sending.
+                    if (d.cc.isBlank() && d.bcc.isBlank()) {
+                        TextButton(onClick = { vm.edit { it.copy(showCc = !it.showCc) }; vm.clearSuggestions() }, enabled = editable) {
+                            Text(if (d.showCc) "Hide Cc/Bcc" else "Add Cc/Bcc")
+                        }
+                    }
+                    if (d.showCc || d.cc.isNotBlank() || d.bcc.isNotBlank()) {
+                        OutlinedTextField(
+                            value = d.cc, onValueChange = { v -> vm.typeRecipients("cc", v) }, label = { Text("Cc") }, enabled = editable,
+                            singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors, keyboardOptions = recipientKeyboard,
+                        )
+                        if (editable && s.suggestFor == "cc") Suggestions(s.suggestions, vm::pickSuggestion)
+                        OutlinedTextField(
+                            value = d.bcc, onValueChange = { v -> vm.typeRecipients("bcc", v) }, label = { Text("Bcc") }, enabled = editable,
+                            singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors, keyboardOptions = recipientKeyboard,
+                        )
+                        if (editable && s.suggestFor == "bcc") Suggestions(s.suggestions, vm::pickSuggestion)
+                    }
                     OutlinedTextField(
-                        value = d.cc, onValueChange = { v -> vm.typeRecipients("cc", v) }, label = { Text("Cc") }, enabled = editable,
+                        value = d.subject, onValueChange = { v -> vm.edit { it.copy(subject = v) }; vm.clearSuggestions() }, label = { Text("Subject") }, enabled = editable,
                         singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     )
-                    if (editable && s.suggestFor == "cc") Suggestions(s.suggestions, vm::pickSuggestion)
+                    Row(
+                        Modifier.clip(Deck.pillShape).background(deck.elevated).border(1.dp, deck.border, Deck.pillShape).padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(onClick = { wrap("**") }, enabled = editable) { Icon(Icons.Default.FormatBold, "Bold") }
+                        IconButton(onClick = { wrap("*") }, enabled = editable) { Icon(Icons.Default.FormatItalic, "Italic") }
+                        IconButton(onClick = { bullet() }, enabled = editable) { Icon(Icons.AutoMirrored.Filled.FormatListBulleted, "Bullet") }
+                        IconButton(onClick = { wrap("[", "](https://)") }, enabled = editable) { Icon(Icons.Default.Link, "Link") }
+                    }
                     OutlinedTextField(
-                        value = d.bcc, onValueChange = { v -> vm.typeRecipients("bcc", v) }, label = { Text("Bcc") }, enabled = editable,
-                        singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
+                        value = body, onValueChange = ::changeBody, placeholder = { Text("Write your message…") }, enabled = editable,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 520.dp), shape = Deck.containerShape, colors = fieldColors,
                     )
-                    if (editable && s.suggestFor == "bcc") Suggestions(s.suggestions, vm::pickSuggestion)
-                }
-                OutlinedTextField(
-                    value = d.subject, onValueChange = { v -> vm.edit { it.copy(subject = v) }; vm.clearSuggestions() }, label = { Text("Subject") }, enabled = editable,
-                    singleLine = true, modifier = Modifier.fillMaxWidth(), shape = Deck.cardShape, colors = fieldColors,
-                )
-                Row(
-                    Modifier.clip(Deck.pillShape).background(deck.elevated).border(1.dp, deck.border, Deck.pillShape).padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = { wrap("**") }, enabled = editable) { Icon(Icons.Default.FormatBold, "Bold") }
-                    IconButton(onClick = { wrap("*") }, enabled = editable) { Icon(Icons.Default.FormatItalic, "Italic") }
-                    IconButton(onClick = { bullet() }, enabled = editable) { Icon(Icons.AutoMirrored.Filled.FormatListBulleted, "Bullet") }
-                    IconButton(onClick = { wrap("[", "](https://)") }, enabled = editable) { Icon(Icons.Default.Link, "Link") }
-                }
-                OutlinedTextField(
-                    value = body, onValueChange = ::changeBody, placeholder = { Text("Write your message…") }, enabled = editable,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp), shape = Deck.containerShape, colors = fieldColors,
-                )
-                if (d.files.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        d.files.forEach { f ->
-                            PillButton(
-                                "${f.name} · ${formatSize(f.size)}${if (f.originalId != null) " · Original" else ""}  ✕",
-                                { vm.edit { it.copy(files = it.files - f) } },
-                                icon = Icons.Default.AttachFile, color = accent, enabled = editable,
-                            )
+                    if (d.files.isNotEmpty()) {
+                        DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 8.dp) {
+                            d.files.forEachIndexed { index, f ->
+                                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Default.AttachFile, null, tint = accent)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(f.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text("${formatSize(f.size)}${if (f.originalId != null) " · Original attachment" else ""}", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                                    }
+                                    IconButton(onClick = { vm.edit { it.copy(files = it.files - f) } }, enabled = editable) {
+                                        Icon(Icons.Default.Close, "Remove ${f.name}")
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                Text("${formatSize(d.files.sumOf { it.size })} attached · 15 MB total limit",
-                    color = deck.textMuted, style = MaterialTheme.typography.bodySmall)
-                if (d.originalAttachmentsMissing) {
-                    DeckCard(modifier = Modifier.fillMaxWidth(), tint = Color(0xFFF59E0B), contentPadding = 12.dp) {
-                        Text("Original attachments unavailable", fontWeight = FontWeight.Bold)
-                        Text("TriMail couldn't find this message's attachments. You can attach them manually or continue without them.",
-                            style = MaterialTheme.typography.bodySmall)
-                        Spacer(Modifier.height(8.dp))
-                        PillButton("Continue without originals", { vm.edit { it.copy(originalAttachmentsMissing = false) } },
-                            color = Color(0xFFF59E0B), enabled = editable)
-                    }
-                }
-                if (d.quotedText.isNotBlank()) {
-                    DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (d.isForward) "Forwarded message" else "Quoted text",
-                                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            PillButton(if (d.includeQuote) "Remove" else "Include",
-                                { vm.edit { it.copy(includeQuote = !it.includeQuote) } }, color = deck.textMuted, enabled = editable)
-                        }
-                        if (d.includeQuote) {
-                            Text(d.quotedText.take(1500), style = MaterialTheme.typography.bodySmall,
-                                color = deck.textMuted, modifier = Modifier.padding(top = 10.dp))
+                    val attachedBytes = d.files.sumOf { it.size }
+                    Text(
+                        "${if (attachedBytes == 0L) "0 B" else formatSize(attachedBytes)} attached · 15 MB total limit",
+                        color = if (attachedBytes > MAX_ATTACHMENTS_BYTES) MaterialTheme.colorScheme.error else deck.textMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (d.originalAttachmentsMissing) {
+                        DeckCard(modifier = Modifier.fillMaxWidth(), tint = Color(0xFFF59E0B), contentPadding = 12.dp) {
+                            Text("Original attachments unavailable", fontWeight = FontWeight.Bold)
+                            Text("TriMail couldn't find this message's attachments. You can attach them manually or continue without them.",
+                                style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(8.dp))
+                            PillButton("Continue without originals", { vm.edit { it.copy(originalAttachmentsMissing = false) } },
+                                color = Color(0xFFF59E0B), enabled = editable)
                         }
                     }
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (s.hasEdits) "Your draft autosaves locally" else "Drafts stay on this device",
-                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { confirmDiscard = true }, enabled = !s.locked) {
-                        Text("Discard draft", color = if (s.locked) deck.textMuted else MaterialTheme.colorScheme.error)
+                    if (d.quotedText.isNotBlank()) {
+                        DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(if (d.isForward) "Forwarded message" else "Quoted text",
+                                    style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                PillButton(if (d.includeQuote) "Remove" else "Include",
+                                    { vm.edit { it.copy(includeQuote = !it.includeQuote) } }, color = deck.textMuted, enabled = editable)
+                            }
+                            if (d.includeQuote) {
+                                Text(
+                                    if (showFullQuote || d.quotedText.length <= 1500) d.quotedText else d.quotedText.take(1500) + "…",
+                                    style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 10.dp),
+                                )
+                                if (d.quotedText.length > 1500) TextButton(onClick = { showFullQuote = !showFullQuote }) {
+                                    Text(if (showFullQuote) "Show preview" else "Show full quoted text")
+                                }
+                            }
+                        }
                     }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (s.hasEdits) "Your draft autosaves locally" else "Drafts stay on this device",
+                            style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { confirmDiscard = true }, enabled = !s.locked) {
+                            Text("Discard draft", color = if (s.locked) deck.textMuted else MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    Spacer(Modifier.height(20.dp))
                 }
-                Spacer(Modifier.height(20.dp))
             }
         }
     }
@@ -800,8 +865,8 @@ private fun Suggestions(list: List<com.trimail.domain.model.Contact>, onPick: (c
             Column(
                 Modifier.fillMaxWidth().clip(Deck.cardShape).clickable { onPick(c) }.padding(horizontal = 10.dp, vertical = 8.dp),
             ) {
-                Text(c.name.ifBlank { c.email }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                if (c.name.isNotBlank()) Text(c.email, style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted, maxLines = 1)
+                Text(c.name.ifBlank { c.email }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (c.name.isNotBlank()) Text(c.email, style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
     }

@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,9 +37,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.trimail.ui.theme.Deck
+import com.trimail.ui.theme.readableOn
+import com.trimail.ui.theme.contrastInk
 
 /** 20.dp tonal container with a hairline border — the deck's standard panel. */
 @Composable
@@ -64,19 +73,21 @@ fun DeckCard(
 /** Compact status / info pill. */
 @Composable
 fun StatusPill(text: String, color: Color, icon: ImageVector? = null, modifier: Modifier = Modifier) {
+    val bg = color.copy(alpha = 0.14f).compositeOver(Deck.colors.card)
+    val fg = color.readableOn(bg)
     Row(
         modifier
             .clip(Deck.pillShape)
-            .background(color.copy(alpha = 0.14f))
+            .background(bg)
             .border(1.dp, color.copy(alpha = 0.22f), Deck.pillShape)
             .padding(horizontal = 8.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = color, modifier = Modifier.size(12.dp))
+            Icon(icon, null, tint = fg, modifier = Modifier.size(12.dp))
             Spacer(Modifier.width(4.dp))
         }
-        Text(text, color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(text, color = fg, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -91,23 +102,24 @@ fun PillButton(
     filled: Boolean = false,
     enabled: Boolean = true,
 ) {
-    val bg = if (filled) color else color.copy(alpha = 0.12f)
-    val fg = if (filled) Color.White else color
+    val bg = if (filled) color else color.copy(alpha = 0.12f).compositeOver(Deck.colors.card)
+    val fg = if (filled) bg.contrastInk() else color.readableOn(bg)
     Row(
         modifier
             .clip(Deck.pillShape)
-            .background(if (enabled) bg else bg.copy(alpha = bg.alpha * 0.4f))
+            .heightIn(min = 48.dp)
+            .background(if (enabled) bg else Deck.colors.elevated)
             .border(1.dp, if (filled) Color.Transparent else color.copy(alpha = 0.25f), Deck.pillShape)
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = fg, modifier = Modifier.size(16.dp))
+            Icon(icon, null, tint = if (enabled) fg else Deck.colors.textMuted, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, color = fg, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(text, color = if (enabled) fg else Deck.colors.textMuted, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
     }
 }
 
@@ -120,18 +132,19 @@ fun DeckIconButton(
     modifier: Modifier = Modifier,
     tint: Color? = null,
     onLongClick: (() -> Unit)? = null,
+    enabled: Boolean = true,
 ) {
     val colors = Deck.colors
     Box(
         modifier
-            .size(40.dp)
+            .size(48.dp)
             .clip(Deck.pillShape)
             .background(colors.elevated)
             .border(1.dp, colors.border, Deck.pillShape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick, onClickLabel = description),
+            .combinedClickable(enabled = enabled, role = Role.Button, onClick = onClick, onLongClick = onLongClick, onClickLabel = description),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, description, tint = tint ?: MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(20.dp))
+        Icon(icon, description, tint = if (!enabled) colors.textMuted.copy(alpha = 0.55f) else (tint ?: MaterialTheme.colorScheme.onSurface).readableOn(colors.elevated), modifier = Modifier.size(20.dp))
     }
 }
 
@@ -156,13 +169,15 @@ fun RowScope.DockItem(icon: ImageVector, label: String, selected: Boolean, onCli
             .weight(1f)
             .clip(RoundedCornerShape(18.dp))
             .background(if (selected) active.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .heightIn(min = 48.dp)
+            .semantics { this.selected = selected }
+            .clickable(role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, label, tint = color, modifier = Modifier.size(20.dp))
+        Icon(icon, null, tint = color.readableOn(Deck.colors.glass.copy(alpha = 1f)), modifier = Modifier.size(20.dp))
         Spacer(Modifier.height(2.dp))
-        Text(label, color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        Text(label, color = color.readableOn(Deck.colors.glass.copy(alpha = 1f)), style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
     }
 }
 
@@ -195,11 +210,13 @@ fun GradientPill(text: String?, icon: ImageVector, onClick: () -> Unit, modifier
         modifier
             .clip(Deck.pillShape)
             .background(Deck.brandGradient)
-            .clickable(onClick = onClick)
+            .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = if (text == null) 14.dp else 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, text ?: "Compose", tint = Color.White, modifier = Modifier.size(18.dp))
+        Icon(icon, if (text == null) "Compose" else null, tint = Color.White, modifier = Modifier.size(18.dp))
         if (text != null) {
             Spacer(Modifier.width(6.dp))
             Text(text, color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge, maxLines = 1)
@@ -232,7 +249,7 @@ fun DeckTopBar(title: String, onBack: () -> Unit, actions: @Composable RowScope.
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         DeckIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
-        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         actions()
     }
 }
