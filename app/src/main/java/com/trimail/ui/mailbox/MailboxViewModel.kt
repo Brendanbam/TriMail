@@ -91,6 +91,7 @@ class MailboxViewModel @Inject constructor(
         if (box.value == Mailbox.NEEDS_REPLY || box.value == Mailbox.WAITING_ON || query.value.isNotBlank()) {
             selectMailbox(Mailbox.INBOX)
         }
+        if (mode.value != value) clearSelection()
         mode.value = value
     }
 

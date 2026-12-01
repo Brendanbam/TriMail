@@ -1,6 +1,8 @@
 package com.trimail.ui.clean
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -26,27 +28,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -56,6 +48,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,20 +67,36 @@ import com.trimail.domain.model.UnsubscribeOutcome
 import com.trimail.domain.repository.MailRepository
 import com.trimail.domain.repository.SettingsRepository
 import com.trimail.sync.SyncCoordinator
-import com.trimail.ui.components.CategoryChip
 import com.trimail.ui.components.relativeTime
 import com.trimail.ui.theme.color
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
+
+data class CleanPreview(val policy: AutoCleanSettings? = null, val plan: CleanPlan? = null, val error: Boolean = false)
+data class CleanupRows<T>(val items: List<T> = emptyList(), val loading: Boolean = true, val error: Boolean = false)
+
+private data class SenderConfirmation(val sender: SenderStat, val archive: Boolean)
+
+private fun startsAutoTrash(previous: AutoCleanSettings, next: AutoCleanSettings) =
+    next.enabled && next.promoAction == CleanAction.TRASH && next.promoDays > 0 &&
+        (!previous.enabled || previous.promoAction != CleanAction.TRASH || previous.promoDays <= 0)
 
 @HiltViewModel
 class AutoCleanViewModel @Inject constructor(
@@ -94,81 +105,144 @@ class AutoCleanViewModel @Inject constructor(
     private val coordinator: SyncCoordinator,
 ) : ViewModel() {
 
-    val settings = settingsRepo.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
-    val history = repo.observeCleanHistory().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val settings = settingsRepo.settings.map<AppSettings, AppSettings?> { it }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val reload = MutableStateFlow(0)
+    private val settingsLock = Mutex()
+    val preview = combine(
+        settingsRepo.settings.map { it.autoClean.copy(enabled = true) }.distinctUntilChanged(), reload,
+    ) { policy, _ -> policy }.flatMapLatest { policy ->
+        flow {
+            emit(CleanPreview(policy))
+            emit(CleanPreview(policy, repo.planAutoClean(policy)))
+        }.catch { emit(CleanPreview(policy, error = true)) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, CleanPreview())
+
+    private fun <T> load(source: Flow<List<T>>) = reload.flatMapLatest {
+        source.map { CleanupRows(it, loading = false) }
+            .onStart { emit(CleanupRows<T>()) }
+            .catch { emit(CleanupRows<T>(loading = false, error = true)) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, CleanupRows<T>())
+
+    val history = load(repo.observeCleanHistory())
+    val senders = load(repo.observeNeverOpenedSenders())
     val pending = repo.observePendingActions().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
-    val senders = repo.observeNeverOpenedSenders().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    val preview = MutableStateFlow(CleanPlan(emptyList()))
-    val working = MutableStateFlow(false)
+    val workLabel = MutableStateFlow<String?>(null)
     val handledSenders = MutableStateFlow(setOf<String>())
 
     private val _msg = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages = _msg.asSharedFlow()
 
-    init {
-        // Re-preview whenever the policy changes.
+    fun refreshPreview() { reload.value++ }
+
+    fun update(block: (AutoCleanSettings) -> AutoCleanSettings, confirmedTrash: Boolean = false) = viewModelScope.launch {
+        try {
+            settingsLock.withLock {
+                if (workLabel.value != null) return@withLock
+                val current = settingsRepo.current().autoClean
+                val next = block(current)
+                if (!confirmedTrash && startsAutoTrash(current, next)) {
+                    // A second quick settings tap may have raced the screen's previous snapshot.
+                    _msg.tryEmit("Automatic Trash needs confirmation. Review the updated settings and try again.")
+                    return@withLock
+                }
+                settingsRepo.setAutoClean(next)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _msg.tryEmit("Could not save cleanup settings")
+        }
+    }
+
+    private fun work(label: String, failure: String, block: suspend () -> Unit) {
+        if (workLabel.value != null) return
+        workLabel.value = label
         viewModelScope.launch {
-            settingsRepo.settings.map { it.autoClean.copy(enabled = true) }.distinctUntilChanged().collectLatest { refreshPreview(it) }
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _msg.tryEmit(failure)
+            } finally {
+                workLabel.value = null
+                refreshPreview()
+            }
         }
     }
 
-    private suspend fun refreshPreview(s: AutoCleanSettings = settings.value.autoClean) {
-        preview.value = runCatching { repo.planAutoClean(s) }.getOrDefault(CleanPlan(emptyList()))
+    fun cleanNow(confirmedPlan: CleanPlan) = work("Cleaning…", "Could not complete cleanup; check pending changes") {
+        val n = coordinator.cleanNow(confirmedPlan)
+        _msg.tryEmit("$n moves confirmed by your mail providers. Pending changes are shown separately.")
     }
 
-    fun update(block: (AutoCleanSettings) -> AutoCleanSettings) = viewModelScope.launch {
-        settingsRepo.setAutoClean(block(settings.value.autoClean))
+    fun undo(key: String) = work("Requesting restore…", "Restore failed") {
+        repo.undoClean(key)
+        _msg.tryEmit("Restore requested — check pending changes or your inbox")
     }
 
-    fun cleanNow(confirmedPlan: CleanPlan) = viewModelScope.launch {
-        working.value = true
-        val n = runCatching { coordinator.cleanNow(confirmedPlan) }.getOrElse { _msg.tryEmit(it.message ?: "Clean failed"); -1 }
-        working.value = false
-        if (n >= 0) _msg.tryEmit("$n moves confirmed by your mail providers. Pending changes are shown separately.")
-        refreshPreview()
-    }
-
-    fun undo(key: String) = viewModelScope.launch {
-        runCatching { repo.undoClean(key) }
-            .onSuccess { _msg.tryEmit("Restore requested — check pending changes or your inbox") }
-            .onFailure { _msg.tryEmit(it.message ?: "Restore failed") }
-    }
-
-    fun unsubscribe(s: SenderStat) = viewModelScope.launch {
-        val key = s.unsubscribeKey ?: return@launch
-        when (val r = repo.unsubscribe(key)) {
-            is UnsubscribeOutcome.Done -> { handledSenders.value += s.email; _msg.tryEmit(r.how) }
-            is UnsubscribeOutcome.Failed -> _msg.tryEmit(r.reason)
-            is UnsubscribeOutcome.OpenUrl -> _msg.tryEmit("open:" + r.url)
+    fun unsubscribe(s: SenderStat) {
+        val key = s.unsubscribeKey ?: return
+        work("Requesting unsubscribe…", "Unsubscribe could not be completed") {
+            when (val r = repo.unsubscribe(key)) {
+                is UnsubscribeOutcome.Done -> { handledSenders.value += s.email; _msg.tryEmit(r.how) }
+                is UnsubscribeOutcome.Failed -> _msg.tryEmit(r.reason)
+                is UnsubscribeOutcome.OpenUrl -> _msg.tryEmit("open:" + r.url)
+            }
         }
     }
 
-    fun autoArchive(s: SenderStat) = viewModelScope.launch {
-        val n = runCatching { repo.autoArchiveSender(s.email) }.getOrDefault(0)
+    fun autoArchive(s: SenderStat) = work(
+        "Creating sender rule…", "Could not finish auto-archive setup; check Sender rules and pending changes",
+    ) {
+        val n = repo.autoArchiveSender(s.email)
         handledSenders.value += s.email
-        _msg.tryEmit("Future mail from ${s.name.ifBlank { s.email }} will skip the inbox" + if (n > 0) " · archived $n" else "")
-        refreshPreview()
+        _msg.tryEmit("Future mail from ${s.name.ifBlank { s.email }} will skip the inbox" +
+            if (n > 0) " · $n archive moves confirmed" else " · check pending changes for current mail")
     }
 }
 
 @Composable
 fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()) {
-    val all by vm.settings.collectAsState()
+    val loadedSettings by vm.settings.collectAsState()
+    val all = loadedSettings
+    if (all == null) {
+        Scaffold(containerColor = Deck.colors.background, topBar = { DeckTopBar("Auto-Clean", onBack) }) { padding ->
+            Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(28.dp))
+            }
+        }
+        return
+    }
     val s = all.autoClean
-    val plan by vm.preview.collectAsState()
+    val preview by vm.preview.collectAsState()
     val senders by vm.senders.collectAsState()
     val history by vm.history.collectAsState()
     val pending by vm.pending.collectAsState()
     val handled by vm.handledSenders.collectAsState()
-    val working by vm.working.collectAsState()
+    val workLabel by vm.workLabel.collectAsState()
+    val working = workLabel != null
+    val previewCurrent = preview.policy == s.copy(enabled = true)
+    val plan = preview.plan.takeIf { previewCurrent }
+    val visibleSenders = senders.items.filter { it.email !in handled }
     val snackbar = remember { SnackbarHostState() }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var confirmPlan by remember { mutableStateOf<CleanPlan?>(null) }
+    var confirmSender by remember { mutableStateOf<SenderConfirmation?>(null) }
+    var confirmPolicy by remember { mutableStateOf<((AutoCleanSettings) -> AutoCleanSettings)?>(null) }
+
+    fun changePolicy(change: (AutoCleanSettings) -> AutoCleanSettings) {
+        val next = change(s)
+        if (startsAutoTrash(s, next)) confirmPolicy = change else vm.update(change)
+    }
 
     LaunchedEffect(vm) {
         vm.messages.collect { m ->
-            if (m.startsWith("open:")) runCatching {
-                ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(m.removePrefix("open:"))))
+            if (m.startsWith("open:")) {
+                if (runCatching {
+                    ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(m.removePrefix("open:"))))
+                }.isFailure) snackbar.showSnackbar("Could not open the unsubscribe page")
             } else snackbar.showSnackbar(m)
         }
     }
@@ -199,7 +273,10 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                                 style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
                             )
                         }
-                        Switch(checked = s.enabled, onCheckedChange = { on -> vm.update { it.copy(enabled = on) } })
+                        Switch(
+                            checked = s.enabled, onCheckedChange = { on -> changePolicy { it.copy(enabled = on) } },
+                            enabled = !working, modifier = Modifier.semantics { contentDescription = "Clean automatically every day" },
+                        )
                     }
                 }
             }
@@ -207,14 +284,18 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
             item {
                 DeckCard(modifier = Modifier.fillMaxWidth()) {
                     Text("What gets tidied", fontWeight = FontWeight.Bold)
-                    DaysChoice(Category.NEWSLETTERS, "Newsletters & promos older than", listOf(3, 7, 14, 30), s.promoDays, allowNever = true) { d -> vm.update { it.copy(promoDays = d) } }
-                    DaysChoice(Category.RECEIPTS, "Receipts & orders older than", listOf(14, 30, 60, 90), s.receiptDays, allowNever = true) { d -> vm.update { it.copy(receiptDays = d) } }
-                    DaysChoice(Category.BILLS, "Bills & subscriptions older than", listOf(60, 90, 180), s.billDays, allowNever = true) { d -> vm.update { it.copy(billDays = d) } }
+                    DaysChoice(Category.NEWSLETTERS, "Newsletters & promos older than", listOf(3, 7, 14, 30), s.promoDays, allowNever = true, enabled = !working) { d -> changePolicy { it.copy(promoDays = d) } }
+                    DaysChoice(Category.RECEIPTS, "Receipts & orders older than", listOf(14, 30, 60, 90), s.receiptDays, allowNever = true, enabled = !working) { d -> changePolicy { it.copy(receiptDays = d) } }
+                    DaysChoice(Category.BILLS, "Bills & subscriptions older than", listOf(60, 90, 180), s.billDays, allowNever = true, enabled = !working) { d -> changePolicy { it.copy(billDays = d) } }
 
                     Text("Promos go to", style = MaterialTheme.typography.bodyMedium, color = deck.textMuted, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         CleanAction.entries.forEach { a ->
-                            PillButton(a.title, { vm.update { it.copy(promoAction = a) } }, color = Category.NEWSLETTERS.color(), filled = s.promoAction == a)
+                            PillButton(
+                                a.title, { changePolicy { it.copy(promoAction = a) } },
+                                modifier = Modifier.semantics { selected = s.promoAction == a },
+                                color = Category.NEWSLETTERS.color(), filled = s.promoAction == a, enabled = !working,
+                            )
                         }
                     }
                     Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -222,10 +303,13 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                             Text("Only clean mail I've opened", fontWeight = FontWeight.SemiBold)
                             Text("Unread mail stays put until you've seen it", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
                         }
-                        Switch(checked = s.onlyRead, onCheckedChange = { v -> vm.update { it.copy(onlyRead = v) } })
+                        Switch(
+                            checked = s.onlyRead, onCheckedChange = { v -> changePolicy { it.copy(onlyRead = v) } },
+                            enabled = !working, modifier = Modifier.semantics { contentDescription = "Only clean mail I've opened" },
+                        )
                     }
                     Text(
-                        "Never touched: Primary mail, anything pinned, starred, snoozed, labelled by a rule, or waiting on your reply. " +
+                        "Scheduled or manual policy cleaning protects Primary mail and mail that is pinned, starred, snoozed, labelled, or needs your reply. " +
                             "Receipts with a tracking number are kept for at least 14 days. Receipts and bills are only ever archived.",
                         style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 12.dp),
                     )
@@ -233,29 +317,49 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
             }
 
             item {
-                DeckCard(tint = if (plan.size > 0) Category.RECEIPTS.color() else null, modifier = Modifier.fillMaxWidth()) {
+                DeckCard(tint = if ((plan?.size ?: 0) > 0) Category.RECEIPTS.color() else null, modifier = Modifier.fillMaxWidth()) {
+                    val headline = when {
+                        !previewCurrent -> "Calculating cleanup estimate…"
+                        preview.error -> "Could not calculate cleanup estimate"
+                        plan == null -> "Calculating cleanup estimate…"
+                        plan.size == 0 -> "No eligible messages right now"
+                        else -> "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}"
+                    }
+                    Text(headline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        if (plan.size == 0) "Your inbox is already tidy ✨" else "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}",
-                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                        if (previewCurrent && preview.error) "Try refreshing the estimate before cleaning."
+                        else "Based on downloaded mail and your current settings. Eligibility is checked again before moving messages.",
+                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
-                    if (plan.size > 0) {
+                    if (plan != null && plan.size > 0) {
                         Spacer(Modifier.height(10.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             plan.byCategory.forEach { (c, n) -> StatusPill("${c.short} · $n", c.color()) }
                         }
-                        Spacer(Modifier.height(14.dp))
-                        if (working) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(10.dp))
-                                Text("Cleaning…", color = deck.textMuted)
-                            }
-                        } else {
+                        val trash = plan.items.count { it.action == CleanAction.TRASH }
+                        Text("${plan.size - trash} to Archive · $trash to Trash", style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 8.dp))
+                    }
+                    if (working || (!previewCurrent || (!preview.error && plan == null))) {
+                        Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(workLabel ?: "Checking eligible messages…", color = deck.textMuted)
+                        }
+                    }
+                    FlowRow(
+                        modifier = Modifier.padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (plan != null && plan.size > 0 && !preview.error) {
                             PillButton(
                                 "Clean now", { confirmPlan = plan }, icon = Icons.Default.CleaningServices,
-                                color = Category.RECEIPTS.color(), filled = true, modifier = Modifier.fillMaxWidth(),
+                                color = Category.RECEIPTS.color(), filled = true, enabled = !working,
                             )
                         }
+                        PillButton("Refresh estimate", vm::refreshPreview, enabled = !working && previewCurrent && (plan != null || preview.error))
                     }
                 }
             }
@@ -266,14 +370,21 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                     style = MaterialTheme.typography.bodySmall)
                 if (pending > 0) Text("$pending mail changes pending (all mail actions)", color = deck.textMuted,
                     style = MaterialTheme.typography.labelSmall)
-                if (history.isEmpty()) Text("No confirmed cleanup moves yet.", color = deck.textMuted)
+                when {
+                    history.loading -> Text("Loading cleanup history…", color = deck.textMuted)
+                    history.error -> {
+                        Text("Could not load cleanup history.", color = MaterialTheme.colorScheme.error)
+                        PillButton("Retry loading", vm::refreshPreview, enabled = !working)
+                    }
+                    history.items.isEmpty() -> Text("No confirmed cleanup moves yet.", color = deck.textMuted)
+                }
             }
-            items(history, key = { "clean:" + it.key }) { entry ->
+            items(history.items, key = { "clean:" + it.key }) { entry ->
                 DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 12.dp) {
                     Text(entry.subject.ifBlank { "(no subject)" }, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text("${entry.action.title} · ${relativeTime(entry.cleanedAt)}", color = deck.textMuted,
                         style = MaterialTheme.typography.labelSmall)
-                    if (entry.canRestore) PillButton("Restore to inbox", { vm.undo(entry.key) }, color = deck.textMuted)
+                    if (entry.canRestore) PillButton("Restore to inbox", { vm.undo(entry.key) }, color = deck.textMuted, enabled = !working, modifier = Modifier.padding(top = 6.dp))
                 }
             }
             item {
@@ -282,22 +393,29 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                     "Bulk senders from the last 90 days where you've left at least half their mail unopened.",
                     style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
-                if (senders.isEmpty()) Text("None yet — nice.", color = deck.textMuted, modifier = Modifier.padding(4.dp, 12.dp))
+                when {
+                    senders.loading -> Text("Loading senders…", color = deck.textMuted)
+                    senders.error -> {
+                        Text("Could not load sender suggestions.", color = MaterialTheme.colorScheme.error)
+                        PillButton("Retry loading", vm::refreshPreview, enabled = !working)
+                    }
+                    visibleSenders.isEmpty() -> Text("No remaining suggestions.", color = deck.textMuted, modifier = Modifier.padding(4.dp, 12.dp))
+                }
             }
 
-            items(senders.filter { it.email !in handled }, key = { it.email }) { st ->
+            items(visibleSenders, key = { it.email }) { st ->
                 DeckCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
-                    Text(st.name.ifBlank { st.email }, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(st.name.ifBlank { st.email }, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(
                         "${st.email} · ${st.total} emails, ${st.unread} unopened",
                         style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        maxLines = 3, overflow = TextOverflow.Ellipsis,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 10.dp)) {
                         if (st.unsubscribeKey != null) {
-                            PillButton("Unsubscribe", { vm.unsubscribe(st) }, color = Category.NEWSLETTERS.color(), filled = true)
+                            PillButton("Unsubscribe", { confirmSender = SenderConfirmation(st, archive = false) }, color = Category.NEWSLETTERS.color(), enabled = !working)
                         }
-                        PillButton("Always archive", { vm.autoArchive(st) }, color = deck.textMuted)
+                        PillButton("Always archive", { confirmSender = SenderConfirmation(st, archive = true) }, color = deck.textMuted, enabled = !working)
                     }
                 }
             }
@@ -305,29 +423,85 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
     }
 
     confirmPlan?.let { confirmed ->
+        val trash = confirmed.items.count { it.action == CleanAction.TRASH }
+        val archive = confirmed.size - trash
         AlertDialog(
             onDismissRequest = { confirmPlan = null },
-            title = { Text("Clean ${confirmed.size} messages?") },
+            title = { Text("Clean up to ${confirmed.size} messages?") },
             text = {
-                Text(
-                    if (confirmed.items.any { it.action == CleanAction.TRASH }) "Promos go to Trash; receipts and bills are archived. This also happens in Gmail and Yahoo."
-                    else "Everything is archived — still searchable and still in Gmail / Yahoo, just out of your inbox."
-                )
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("$archive to Archive · $trash to Trash", fontWeight = FontWeight.Bold)
+                    Text("Moves also affect your Gmail and Yahoo mailboxes. Messages that no longer qualify are skipped.")
+                    Text("No email is permanently deleted by Auto-Clean. Providers may later empty Trash automatically. Confirmed moves appear in Cleanup history, where you can request a restore.")
+                }
             },
-            confirmButton = { TextButton(onClick = { confirmPlan = null; vm.cleanNow(confirmed) }) { Text("Clean") } },
+            confirmButton = {
+                TextButton(enabled = !working, onClick = { confirmPlan = null; vm.cleanNow(confirmed) }) {
+                    Text("Move messages", color = if (trash > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                }
+            },
             dismissButton = { TextButton(onClick = { confirmPlan = null }) { Text("Cancel") } },
+        )
+    }
+
+    confirmSender?.let { confirmed ->
+        val sender = confirmed.sender
+        AlertDialog(
+            onDismissRequest = { confirmSender = null },
+            title = { Text(if (confirmed.archive) "Create archive rule?" else "Unsubscribe from this sender?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(sender.email, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (confirmed.archive) "This creates a sender rule and requests archive of existing matching inbox mail across your accounts. Future messages from this address will skip the inbox. You can edit the rule in Sender rules."
+                        else "This requests unsubscribe for the selected mailing list. It may send a request or open a website for confirmation. Existing emails remain in your mailbox."
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !working, onClick = {
+                    confirmSender = null
+                    if (confirmed.archive) vm.autoArchive(confirmed.sender) else vm.unsubscribe(confirmed.sender)
+                }) { Text(if (confirmed.archive) "Create rule" else "Unsubscribe") }
+            },
+            dismissButton = { TextButton(onClick = { confirmSender = null }) { Text("Cancel") } },
+        )
+    }
+
+    confirmPolicy?.let { change ->
+        AlertDialog(
+            onDismissRequest = { confirmPolicy = null },
+            title = { Text("Enable automatic moves to Trash?") },
+            text = {
+                Text("Eligible newsletters and promos will be moved to Trash during daily cleanup, including in Gmail and Yahoo. Other categories are only archived. Providers may later empty Trash. You can change this policy at any time.",
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmButton = {
+                TextButton(enabled = !working, onClick = { confirmPolicy = null; vm.update(change, confirmedTrash = true) }) {
+                    Text("Enable", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmPolicy = null }) { Text("Cancel") } },
         )
     }
 }
 
 @Composable
-private fun DaysChoice(category: Category, title: String, options: List<Int>, selected: Int, allowNever: Boolean, onPick: (Int) -> Unit) {
+private fun DaysChoice(category: Category, title: String, options: List<Int>, selected: Int, allowNever: Boolean, enabled: Boolean, onPick: (Int) -> Unit) {
     Column(Modifier.padding(top = 12.dp)) {
-        Text(title, style = MaterialTheme.typography.bodyMedium, color = category.color(), fontWeight = FontWeight.SemiBold)
+        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            options.forEach { d -> PillButton("$d days", { onPick(d) }, color = category.color(), filled = selected == d) }
-            if (allowNever) PillButton("Never", { onPick(0) }, color = category.color(), filled = selected == 0)
+            options.forEach { d ->
+                val picked = selected == d
+                PillButton("$d days", { onPick(d) }, modifier = Modifier.semantics { this.selected = picked },
+                    color = category.color(), filled = picked, enabled = enabled)
+            }
+            if (allowNever) {
+                val picked = selected == 0
+                PillButton("Never", { onPick(0) }, modifier = Modifier.semantics { this.selected = picked },
+                    color = category.color(), filled = picked, enabled = enabled)
+            }
         }
     }
 }

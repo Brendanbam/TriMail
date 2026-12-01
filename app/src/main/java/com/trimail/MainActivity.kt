@@ -10,6 +10,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,6 +34,7 @@ import com.trimail.ui.mailbox.MailboxScreen
 import com.trimail.ui.rules.RulesScreen
 import com.trimail.ui.settings.SettingsScreen
 import com.trimail.ui.theme.TriMailTheme
+import com.trimail.ui.theme.Deck
 import com.trimail.ui.thread.ThreadScreen
 import com.trimail.ui.tracker.TrackerScreen
 import dagger.hilt.android.AndroidEntryPoint
@@ -88,6 +91,14 @@ class MainActivity : ComponentActivity() {
             val vm: MainViewModel = hiltViewModel()
             val settings by vm.settings.collectAsStateWithLifecycle()
             TriMailTheme(settings) {
+                // An in-app light/dark override must update system-bar icons, not just Compose surfaces.
+                val dark = Deck.colors.isDark
+                SideEffect {
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = !dark
+                        isAppearanceLightNavigationBars = !dark
+                    }
+                }
                 val nav = rememberNavController()
                 LaunchedEffect(pendingRoute) {
                     pendingRoute?.let { nav.navigate(it); pendingRoute = null }

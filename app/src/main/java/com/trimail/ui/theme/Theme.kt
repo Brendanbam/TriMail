@@ -20,14 +20,20 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.Category
 import com.trimail.domain.model.MailAccount
 import com.trimail.domain.model.ThemeMode
+
+/** A brand accent may need a darker/lighter tone to remain readable on a given surface. */
+fun Color.readableOn(background: Color): Color = Color(Contrast.readable(toArgb(), background.toArgb()))
+fun Color.contrastInk(): Color = Color(Contrast.ink(toArgb()))
 
 /** Account accents: Gmail 1 = blue, Gmail 2 = rose, Yahoo = violet, then extras for renamed/extra accounts. */
 object AccountColors {
@@ -85,7 +91,7 @@ object Deck {
     val cardShape = RoundedCornerShape(16.dp)
     val containerShape = RoundedCornerShape(20.dp)
     val pillShape = RoundedCornerShape(50)
-    val brandGradient = Brush.linearGradient(listOf(Color(0xFF3B82F6), Color(0xFF8B5CF6), Color(0xFFF43F5E)))
+    val brandGradient = Brush.linearGradient(listOf(Color(0xFF255CC6), Color(0xFF693AC6), Color(0xFFBC2953)))
 }
 
 private fun obsidianScheme() = darkColorScheme(
@@ -160,14 +166,16 @@ fun TriMailTheme(settings: AppSettings, content: @Composable () -> Unit) {
 fun AccountBadge(account: MailAccount?, modifier: Modifier = Modifier) {
     if (account == null) return
     val c = AccountColors.of(account.colorIndex)
+    val bg = c.copy(alpha = 0.16f).compositeOver(Deck.colors.card)
     Surface(
-        color = c.copy(alpha = 0.16f), contentColor = c, shape = Deck.pillShape,
+        color = bg, contentColor = c.readableOn(bg), shape = Deck.pillShape,
         modifier = modifier.border(1.dp, c.copy(alpha = 0.28f), Deck.pillShape),
     ) {
         Text(
             account.label,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
         )
     }

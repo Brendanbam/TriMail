@@ -30,7 +30,7 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: true
-          script: ./gradlew --no-daemon connectedDebugAndroidTest
+          script: bash tests/run-device-tests.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:

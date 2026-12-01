@@ -7,6 +7,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,12 +28,15 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.Forward
@@ -50,7 +58,11 @@ import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.Unsubscribe
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +76,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +88,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -117,7 +135,11 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -125,6 +147,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
 import javax.inject.Inject
+
+data class ThreadLookup(
+    val key: String?,
+    val message: EmailMessage? = null,
+    val loaded: Boolean = false,
+    val error: String? = null,
+)
 
 @HiltViewModel
 class ThreadViewModel @Inject constructor(
@@ -135,16 +164,34 @@ class ThreadViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val key = MutableStateFlow(savedState.get<String>("key"))
+    val selectedKey = key.asStateFlow()
+    private val reload = MutableStateFlow(0)
 
-    val message = key.filterNotNull().flatMapLatest { repo.observeMessage(it) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    // Tag each result with the requested key so the previous thread cannot briefly appear as
+    // the newly selected thread while Room emits its next value.
+    val lookup = combine(key, reload) { k, _ -> k }.flatMapLatest { k ->
+        if (k == null) flowOf(ThreadLookup(null, loaded = true))
+        else repo.observeMessage(k)
+            .map { ThreadLookup(k, message = it, loaded = true) }
+            .onStart { emit(ThreadLookup(k)) }
+            .catch { emit(ThreadLookup(k, loaded = true, error = it.message ?: "Couldn't load message")) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, ThreadLookup(key.value))
 
-    val thread = message.flatMapLatest { m -> if (m == null) flowOf(emptyList()) else repo.observeThread(m.threadKey) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val thread = lookup.flatMapLatest { result ->
+        if (result.message == null) flowOf(emptyList()) else repo.observeThread(result.message.threadKey)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val attachments = message.flatMapLatest { m -> if (m == null) flowOf(emptyList()) else repo.observeThreadAttachments(m.threadKey) }
-        .map { l -> l.groupBy { it.messageKey } }
+    val attachments = lookup.flatMapLatest { result ->
+        if (result.message == null) flowOf(emptyList()) else repo.observeThreadAttachments(result.message.threadKey)
+    }.map { l -> l.groupBy { it.messageKey } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    private val _busy = MutableStateFlow(false)
+    val busy = _busy.asStateFlow()
+    private val _downloading = MutableStateFlow(setOf<Long>())
+    val downloading = _downloading.asStateFlow()
+
+    fun retryLoading() { reload.value++ }
 
     val accounts = accountRepo.observeAccounts().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val settings = settingsRepo.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
@@ -152,7 +199,7 @@ class ThreadViewModel @Inject constructor(
     /** Messages for which the user tapped "Show images". */
     val imagesAllowed = MutableStateFlow(setOf<String>())
 
-    private val _events = MutableSharedFlow<ThreadEvent>(extraBufferCapacity = 4)
+    private val _events = MutableSharedFlow<Pair<String, ThreadEvent>>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
     init {
@@ -170,63 +217,95 @@ class ThreadViewModel @Inject constructor(
         runCatching { repo.markThreadRead(k) }
     }
 
-    private fun act(done: String?, close: Boolean, block: suspend (String) -> Unit) {
-        val k = key.value ?: return
+    /** Even if the UI was drawn a frame ago, do not apply an action to a different selection. */
+    fun canActOn(expectedKey: String?): Boolean =
+        expectedKey != null && key.value == expectedKey &&
+            lookup.value.key == expectedKey && lookup.value.message?.key == expectedKey && !_busy.value
+
+    private fun isVisibleMessage(msgKey: String): Boolean {
+        val head = lookup.value.message ?: return false
+        return head.key == key.value && (head.key == msgKey ||
+            thread.value.any { it.key == msgKey && it.threadKey == head.threadKey })
+    }
+
+    private fun emitFor(k: String, event: ThreadEvent) {
+        if (key.value == k) _events.tryEmit(k to event)
+    }
+
+    private fun runUiAction(expectedKey: String?, block: suspend (String) -> Unit) {
+        if (expectedKey == null || key.value != expectedKey || !canActOn(expectedKey)) return
+        _busy.value = true
         viewModelScope.launch {
-            runCatching { block(k) }
-                .onSuccess {
-                    done?.let { _events.tryEmit(ThreadEvent.Message(it)) }
-                    if (close) _events.tryEmit(ThreadEvent.Close)
-                }
-                .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Failed")) }
+            try { block(expectedKey) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { emitFor(expectedKey, ThreadEvent.Message(e.message ?: "Action failed")) }
+            finally { _busy.value = false }
         }
     }
 
-    fun archive() = act("Archived", true) { repo.archive(it) }
-    fun restore() = act("Restored to inbox", true) { repo.restore(it) }
-    fun resumeFollowUp(msgKey: String) = viewModelScope.launch {
-        runCatching { repo.restoreFollowUp(msgKey) }
-            .onSuccess { _events.tryEmit(ThreadEvent.Message("Follow-up resumed")) }
-            .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Couldn't resume follow-up")) }
+    private fun act(expectedKey: String?, done: String?, close: Boolean, block: suspend (String) -> Unit) =
+        runUiAction(expectedKey) { k ->
+            block(k)
+            done?.let { emitFor(k, ThreadEvent.Message(it)) }
+            if (close) emitFor(k, ThreadEvent.Close)
+        }
+
+    fun archive(expectedKey: String?) = act(expectedKey, "Archived", true) { repo.archive(it) }
+    fun restore(expectedKey: String?) = act(expectedKey, "Restored to inbox", true) { repo.restore(it) }
+    fun resumeFollowUp(msgKey: String) {
+        if (!isVisibleMessage(msgKey)) return
+        runUiAction(key.value) { k ->
+            repo.restoreFollowUp(msgKey)
+            emitFor(k, ThreadEvent.Message("Follow-up resumed"))
+        }
     }
-    fun reportSpam() = act("Reported as spam", true) { repo.reportSpam(it) }
-    fun notSpam() = act("Moved to inbox — not spam", true) { repo.notSpam(it) }
-    fun rsvp(msgKey: String, answer: CalendarInvite.Companion.Rsvp) = viewModelScope.launch {
-        runCatching { repo.rsvp(msgKey, answer) }
-            .onSuccess { _events.tryEmit(ThreadEvent.Message("${answer.verb} — the organizer has been told")) }
-            .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Couldn't send your reply")) }
+    fun reportSpam(expectedKey: String?) = act(expectedKey, "Reported as spam", true) { repo.reportSpam(it) }
+    fun notSpam(expectedKey: String?) = act(expectedKey, "Moved to inbox — not spam", true) { repo.notSpam(it) }
+    fun rsvp(msgKey: String, answer: CalendarInvite.Companion.Rsvp) {
+        if (!isVisibleMessage(msgKey)) return
+        runUiAction(key.value) { k ->
+            repo.rsvp(msgKey, answer)
+            emitFor(k, ThreadEvent.Message("${answer.verb} — the organizer has been told"))
+        }
     }
-    fun blockSender() {
+    fun blockSender(expectedKey: String?) = runUiAction(expectedKey) { k ->
+        val email = repo.blockSender(k)
+        emitFor(k, ThreadEvent.Message(email?.let { "Blocked $it — future mail goes to spam (undo in Rules)" } ?: "Can't block this sender"))
+        if (email != null) emitFor(k, ThreadEvent.Close)
+    }
+    fun trash(expectedKey: String?) = act(expectedKey, "Moved to Trash", true) { repo.trash(it) }
+    fun markUnread(expectedKey: String?) = act(expectedKey, "Marked unread", true) { repo.setRead(it, false) }
+    fun togglePin(expectedKey: String?) = act(expectedKey, null, false) { repo.setPinned(it, lookup.value.message?.pinned != true) }
+    fun snooze(expectedKey: String?, until: Long) = act(expectedKey, "Snoozed", true) { repo.snooze(it, until) }
+    fun move(expectedKey: String?, target: MoveTarget) = act(expectedKey, "Moved", target !is MoveTarget.ToCategory) { repo.move(it, target) }
+    fun allowImages(msgKey: String) { if (isVisibleMessage(msgKey)) imagesAllowed.value = imagesAllowed.value + msgKey }
+
+    fun unsubscribe(msgKey: String) {
+        if (!isVisibleMessage(msgKey)) return
+        runUiAction(key.value) { k ->
+            when (val r = repo.unsubscribe(msgKey)) {
+                is UnsubscribeOutcome.Done -> emitFor(k, ThreadEvent.Message(r.how))
+                is UnsubscribeOutcome.Failed -> emitFor(k, ThreadEvent.Message(r.reason))
+                is UnsubscribeOutcome.OpenUrl -> emitFor(k, ThreadEvent.OpenUrl(r.url))
+            }
+        }
+    }
+
+    fun openAttachment(a: Attachment) {
         val k = key.value ?: return
+        if (!isVisibleMessage(a.messageKey) || a.id in _downloading.value) return
+        _downloading.value = _downloading.value + a.id
         viewModelScope.launch {
-            runCatching { repo.blockSender(k) }
-                .onSuccess { email ->
-                    _events.tryEmit(ThreadEvent.Message(email?.let { "Blocked $it — future mail goes to spam (undo in Rules)" } ?: "Can't block this sender"))
-                    if (email != null) _events.tryEmit(ThreadEvent.Close)
-                }
-                .onFailure { _events.tryEmit(ThreadEvent.Message(it.message ?: "Failed")) }
+            try {
+                val file = repo.downloadAttachment(a.id)
+                emitFor(k, ThreadEvent.OpenFile(file, a.mimeType))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                emitFor(k, ThreadEvent.Message("Download failed: ${e.message ?: "Couldn't open attachment"}"))
+            } finally {
+                _downloading.value = _downloading.value - a.id
+            }
         }
-    }
-    fun trash() = act("Moved to Trash", true) { repo.trash(it) }
-    fun markUnread() = act("Marked unread", true) { repo.setRead(it, false) }
-    fun togglePin() = act(null, false) { repo.setPinned(it, message.value?.pinned != true) }
-    fun snooze(until: Long) = act("Snoozed", true) { repo.snooze(it, until) }
-    fun move(target: MoveTarget) = act("Moved", target !is MoveTarget.ToCategory) { repo.move(it, target) }
-    fun allowImages(msgKey: String) { imagesAllowed.value = imagesAllowed.value + msgKey }
-
-    fun unsubscribe(msgKey: String) = viewModelScope.launch {
-        when (val r = repo.unsubscribe(msgKey)) {
-            is UnsubscribeOutcome.Done -> _events.tryEmit(ThreadEvent.Message(r.how))
-            is UnsubscribeOutcome.Failed -> _events.tryEmit(ThreadEvent.Message(r.reason))
-            is UnsubscribeOutcome.OpenUrl -> _events.tryEmit(ThreadEvent.OpenUrl(r.url))
-        }
-    }
-
-    fun openAttachment(a: Attachment) = viewModelScope.launch {
-        _events.tryEmit(ThreadEvent.Message("Downloading ${a.filename}…"))
-        runCatching { repo.downloadAttachment(a.id) }
-            .onSuccess { _events.tryEmit(ThreadEvent.OpenFile(it, a.mimeType)) }
-            .onFailure { _events.tryEmit(ThreadEvent.Message("Download failed: ${it.message}")) }
     }
 }
 
@@ -249,100 +328,167 @@ fun ThreadScreen(onBack: () -> Unit, onCompose: ComposeNav, vm: ThreadViewModel 
  */
 @Composable
 fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: ComposeNav, embedded: Boolean = false) {
-    val message by vm.message.collectAsState()
-    val thread by vm.thread.collectAsState()
+    val selectedKey by vm.selectedKey.collectAsState()
+    val lookup by vm.lookup.collectAsState()
+    val observedThread by vm.thread.collectAsState()
     val attachments by vm.attachments.collectAsState()
     val accounts by vm.accounts.collectAsState()
     val settings by vm.settings.collectAsState()
     val allowed by vm.imagesAllowed.collectAsState()
+    val busy by vm.busy.collectAsState()
+    val downloading by vm.downloading.collectAsState()
     val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
-    var showSnooze by remember { mutableStateOf(false) }
-    var showMove by remember { mutableStateOf(false) }
+    val latestOnBack by rememberUpdatedState(onBack)
+    var showSnooze by remember(selectedKey) { mutableStateOf(false) }
+    var showMove by remember(selectedKey) { mutableStateOf(false) }
+    var confirmation by remember(selectedKey) { mutableStateOf<ThreadConfirmation?>(null) }
     val accountMap = accounts.associateBy { it.id }
     val deck = Deck.colors
-    val openUrl: (String) -> Unit = { url -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
+    val head = lookup.message.takeIf { lookup.key == selectedKey }
+    val displayedThread = head?.let { h ->
+        observedThread.filter { it.threadKey == h.threadKey }.ifEmpty { listOf(h) }
+    }.orEmpty()
+    val actionsEnabled = head != null && !busy
+    val account = head?.let { accountMap[it.accountId] }
+    val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
+    val replyTarget = displayedThread.lastOrNull { !it.isOutgoing } ?: head
+    val listState = rememberLazyListState()
+    LaunchedEffect(head?.threadKey) {
+        if (head != null) listState.scrollToItem(0)
+    }
 
     LaunchedEffect(vm) {
-        vm.events.collect { e ->
+        vm.events.collect { (eventKey, e) ->
+            if (vm.selectedKey.value != eventKey) return@collect
+            // Snackbar display is suspending; don't make Close/OpenFile wait for its timeout.
+            fun showMessage(text: String) {
+                snackbar.currentSnackbarData?.dismiss()
+                launch { snackbar.showSnackbar(text) }
+            }
             when (e) {
-                is ThreadEvent.Message -> snackbar.showSnackbar(e.text)
-                is ThreadEvent.OpenUrl -> openUrl(e.url)
-                is ThreadEvent.OpenFile -> runCatching {
-                    val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", e.file)
-                    ctx.startActivity(
-                        Intent.createChooser(
-                            Intent(Intent.ACTION_VIEW).setDataAndType(uri, e.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
-                            e.file.name,
-                        )
-                    )
+                is ThreadEvent.Message -> showMessage(e.text)
+                is ThreadEvent.OpenUrl -> {
+                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(e.url))) }
+                        .onFailure { showMessage("No app could open this link") }
                 }
-                ThreadEvent.Close -> onBack?.invoke()
+                is ThreadEvent.OpenFile -> {
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", e.file)
+                        ctx.startActivity(
+                            Intent.createChooser(
+                                Intent(Intent.ACTION_VIEW).setDataAndType(uri, e.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                                e.file.name,
+                            )
+                        )
+                    }.onFailure { showMessage("No app could open this attachment") }
+                }
+                ThreadEvent.Close -> latestOnBack?.invoke()
             }
         }
     }
 
-    if (showSnooze) SnoozeDialog(onDismiss = { showSnooze = false }) { showSnooze = false; vm.snooze(it) }
-    if (showMove) MoveDialog(onDismiss = { showMove = false }) { showMove = false; vm.move(it) }
-
-    val head = message
-    val account = head?.let { accountMap[it.accountId] }
-    val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
-    val replyTarget = thread.lastOrNull { !it.isOutgoing } ?: head
+    if (showSnooze && head != null) SnoozeDialog(onDismiss = { showSnooze = false }) {
+        showSnooze = false; vm.snooze(head.key, it)
+    }
+    if (showMove && head != null) MoveDialog(onDismiss = { showMove = false }) {
+        showMove = false; vm.move(head.key, it)
+    }
+    confirmation?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = { confirmation = null },
+            title = { Text(prompt.title) },
+            text = { Text(prompt.description) },
+            confirmButton = { TextButton(enabled = actionsEnabled, onClick = {
+                confirmation = null
+                if (vm.canActOn(prompt.expectedKey)) prompt.action()
+            }) { Text(prompt.confirmText) } },
+            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } },
+        )
+    }
 
     Scaffold(
         containerColor = if (embedded) deck.card else deck.background,
         contentWindowInsets = if (embedded) WindowInsets(0) else androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
         topBar = {
-            ThreadActionBar(
-                embedded = embedded,
-                pinned = head?.pinned == true,
-                onBack = onBack,
-                onArchive = vm::archive,
-                onDelete = vm::trash,
-                onSnooze = { showSnooze = true },
-                onUnread = vm::markUnread,
-                onPin = vm::togglePin,
-                onMove = { showMove = true },
-                onSpam = vm::reportSpam,
-                onBlock = vm::blockSender,
-                inSpam = head?.folder == Folder.SPAM,
-                canRestore = head?.folder in setOf(Folder.ARCHIVE, Folder.TRASH),
-                onRestore = vm::restore,
-                onNotSpam = vm::notSpam,
-                onPrint = { printThread(ctx, head?.subject.orEmpty(), thread) },
-            )
+            key(selectedKey) {
+                ThreadActionBar(
+                    embedded = embedded,
+                    pinned = head?.pinned == true,
+                    enabled = actionsEnabled,
+                    busy = busy,
+                    onBack = onBack,
+                    onArchive = { vm.archive(head?.key) },
+                    onDelete = {
+                        confirmation = ThreadConfirmation(head?.key, "Move to Trash?", "Move this conversation to Trash.", "Move to Trash") { vm.trash(head?.key) }
+                    },
+                    onSnooze = { showSnooze = true },
+                    onUnread = { vm.markUnread(head?.key) },
+                    onPin = { vm.togglePin(head?.key) },
+                    onMove = { showMove = true },
+                    onSpam = {
+                        confirmation = ThreadConfirmation(head?.key, "Report spam?", "Report the incoming mail in this conversation as spam.", "Report spam") { vm.reportSpam(head?.key) }
+                    },
+                    onBlock = {
+                        confirmation = ThreadConfirmation(head?.key, "Block sender?", "Future mail from ${head?.fromEmail.orEmpty()} will go to Spam, and existing inbox mail from the sender will also be moved. You can undo the rule in Rules.", "Block sender") { vm.blockSender(head?.key) }
+                    },
+                    inSpam = head?.folder == Folder.SPAM,
+                    canRestore = head?.folder in setOf(Folder.ARCHIVE, Folder.TRASH),
+                    canBlock = head?.isOutgoing == false,
+                    onRestore = { vm.restore(head?.key) },
+                    onNotSpam = { vm.notSpam(head?.key) },
+                    onPrint = { if (vm.canActOn(head?.key)) printThread(ctx, head?.subject.orEmpty(), displayedThread) },
+                )
+            }
         },
         bottomBar = {
             if (head != null && replyTarget != null) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(if (embedded) deck.card else deck.background)
+                BoxWithConstraints(
+                    Modifier.fillMaxWidth().background(if (embedded) deck.card else deck.background)
                         .then(if (embedded) Modifier else Modifier.navigationBarsPadding())
                         .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PillButton(
-                        "Reply from ${account?.label ?: "account"}",
-                        { onCompose("REPLY", replyTarget.key, null, null) },
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.AutoMirrored.Filled.Reply,
-                        color = accent,
-                        filled = true,
-                    )
-                    DeckIconButton(Icons.AutoMirrored.Filled.ReplyAll, "Reply all", { onCompose("REPLY_ALL", replyTarget.key, null, null) }, tint = accent)
-                    DeckIconButton(Icons.AutoMirrored.Filled.Forward, "Forward", { onCompose("FORWARD", (thread.lastOrNull() ?: head).key, null, null) }, tint = accent)
+                    val compact = maxWidth < 220.dp
+                    val onReply: () -> Unit = { if (vm.canActOn(head.key)) onCompose("REPLY", replyTarget.key, null, null) }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (compact) Arrangement.SpaceEvenly else Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (compact) {
+                            DeckIconButton(Icons.AutoMirrored.Filled.Reply, "Reply", onReply, tint = accent, enabled = actionsEnabled)
+                        } else {
+                            PillButton(
+                                "Reply", onReply, modifier = Modifier.weight(1f), icon = Icons.AutoMirrored.Filled.Reply,
+                                color = accent, filled = true, enabled = actionsEnabled,
+                            )
+                        }
+                        DeckIconButton(Icons.AutoMirrored.Filled.ReplyAll, "Reply all", { if (vm.canActOn(head.key)) onCompose("REPLY_ALL", replyTarget.key, null, null) }, tint = accent, enabled = actionsEnabled)
+                        DeckIconButton(Icons.AutoMirrored.Filled.Forward, "Forward", { if (vm.canActOn(head.key)) onCompose("FORWARD", (displayedThread.lastOrNull() ?: head).key, null, null) }, tint = accent, enabled = actionsEnabled)
+                    }
                 }
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         if (head == null) {
-            Text("Loading…", Modifier.padding(padding).padding(24.dp), color = deck.textMuted)
+            Box(Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (selectedKey == null) {
+                        Text("Select a conversation", color = deck.textMuted)
+                    } else if (lookup.key != selectedKey || !lookup.loaded) {
+                        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
+                        Text("Loading conversation…", color = deck.textMuted)
+                    } else {
+                        Text(if (lookup.error != null) "Couldn't load conversation" else "Message is no longer available", fontWeight = FontWeight.SemiBold)
+                        Text(lookup.error ?: "It may have been moved or removed from the local mailbox.", color = deck.textMuted)
+                        PillButton("Retry loading", vm::retryLoading)
+                    }
+                }
+            }
             return@Scaffold
         }
+        val thread = displayedThread
         val lastKey = thread.lastOrNull()?.key
         val tracking = thread.flatMap { it.tracking }.distinctBy { it.number }
         val bill = thread.lastOrNull { it.billAmount != null || it.billDueDate != null }
@@ -357,130 +503,150 @@ fun ThreadContent(vm: ThreadViewModel, onBack: (() -> Unit)?, onCompose: Compose
                 EmailSafety.suspiciousReason(it.fromName, it.fromEmail, it.subject, it.bodyText, it.bodyHtml, true) == null
         }
 
-        LazyColumn(
-            Modifier.padding(padding).fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item(key = "subject") {
-                Column {
-                    Text(head.subject.ifBlank { "(no subject)" }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(8.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        AccountBadge(account)
-                        CategoryChip(head.category)
-                        if (head.needsReply && !head.followUpDismissed) StatusPill("Needs reply", Color(0xFFF59E0B))
-                        head.labels.forEach { LabelChip(it) }
-                        StatusPill("${thread.size} message${if (thread.size == 1) "" else "s"}", deck.textMuted)
+        Box(Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            LazyColumn(
+                Modifier.widthIn(max = 920.dp).fillMaxSize(),
+                state = listState,
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item(key = "subject") {
+                    Column {
+                        Text(head.subject.ifBlank { "(no subject)" }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AccountBadge(account)
+                            CategoryChip(head.category)
+                            if (head.needsReply && !head.followUpDismissed) StatusPill("Needs reply", Color(0xFFF59E0B))
+                            head.labels.forEach { LabelChip(it) }
+                            StatusPill("${thread.size} message${if (thread.size == 1) "" else "s"}", deck.textMuted)
+                        }
                     }
                 }
-            }
 
-            // ---- smart extraction cards above the conversation
-            if (inviteMsg != null && invite != null) {
-                // No RSVP buttons on your own meetings.
-                val mine = invite.organizerEmail?.equals(accountMap[inviteMsg.accountId]?.email, ignoreCase = true) == true
-                item(key = "invite") { InviteCard(invite, rsvp = invite.canRsvp && !mine, onRsvp = { vm.rsvp(inviteMsg.key, it) }, onAdd = { addToCalendar(ctx, invite) }) }
-            }
-            if (head.folder == com.trimail.domain.model.Folder.SPAM) {
-                item(key = "spam") {
-                    DeckCard(tint = Color(0xFFEF4444), modifier = Modifier.fillMaxWidth()) {
-                        CardHeader(Icons.Default.Report, "This conversation is in Spam", Color(0xFFEF4444))
-                        Spacer(Modifier.height(8.dp))
-                        PillButton("Not spam — move to inbox", { vm.notSpam() }, icon = Icons.Default.Inbox, color = Color(0xFF10B981), filled = true)
-                    }
+                // ---- smart extraction cards above the conversation
+                if (inviteMsg != null && invite != null) {
+                    // No RSVP buttons on your own meetings.
+                    val mine = invite.organizerEmail?.equals(accountMap[inviteMsg.accountId]?.email, ignoreCase = true) == true
+                    item(key = "invite") { InviteCard(invite, rsvp = invite.canRsvp && !mine, enabled = actionsEnabled, onRsvp = { answer ->
+                        confirmation = ThreadConfirmation(head.key, "Respond to meeting?", "${answer.verb} — send your response to the organizer?", "Send response") { vm.rsvp(inviteMsg.key, answer) }
+                    }, onAdd = { addToCalendar(ctx, invite) }) }
                 }
-            }
-            if (otp != null) {
-                item(key = "otp") {
-                    val tint = Color(0xFF8B5CF6)
-                    DeckCard(tint = tint, modifier = Modifier.fillMaxWidth()) {
-                        CardHeader(Icons.Default.Key, "Sign-in code", tint)
-                        Spacer(Modifier.height(10.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                otp,
-                                Modifier.weight(1f).clickable { com.trimail.sync.CodeClipboard.copy(ctx, otp) },
-                                style = MaterialTheme.typography.headlineMedium,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                letterSpacing = androidx.compose.ui.unit.TextUnit(4f, androidx.compose.ui.unit.TextUnitType.Sp),
-                            )
-                            PillButton("Copy", { com.trimail.sync.CodeClipboard.copy(ctx, otp) }, icon = Icons.Default.ContentCopy, color = tint, filled = true)
+                if (head.folder == com.trimail.domain.model.Folder.SPAM) {
+                    item(key = "spam") {
+                        DeckCard(tint = Color(0xFFEF4444), modifier = Modifier.fillMaxWidth()) {
+                            CardHeader(Icons.Default.Report, "This conversation is in Spam", Color(0xFFEF4444))
+                            Spacer(Modifier.height(8.dp))
+                            PillButton("Not spam — move to inbox", { vm.notSpam(head.key) }, icon = Icons.Default.Inbox, color = Color(0xFF10B981), filled = true, enabled = actionsEnabled)
                         }
                     }
                 }
-            }
-            if (tracking.isNotEmpty()) {
-                item(key = "tracking") {
-                    DeckCard(tint = Category.RECEIPTS.color(), modifier = Modifier.fillMaxWidth()) {
-                        CardHeader(Icons.Default.LocalShipping, "Package tracking", Category.RECEIPTS.color())
-                        Spacer(Modifier.height(10.dp))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            tracking.forEach { t ->
-                                val label = listOfNotNull(t.status?.takeIf { it != com.trimail.domain.model.PackageStatus.NONE }?.label, t.carrier).joinToString(" · ")
-                                PillButton(
-                                    "$label · ${t.number.takeLast(8)}",
-                                    { com.trimail.ui.tracker.TrackActivity.open(ctx, t.url, "${t.carrier} · ${t.number.takeLast(8)}") },
-                                    color = Category.RECEIPTS.color(),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            if (bill != null) {
-                item(key = "bill") {
-                    DeckCard(tint = Category.BILLS.color(), modifier = Modifier.fillMaxWidth()) {
-                        CardHeader(Icons.Default.Payments, "Bill", Category.BILLS.color())
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                            bill.billAmount?.let { BillFact("Amount", it) }
-                            bill.billDueDate?.let { BillFact("Due", it) }
-                        }
-                    }
-                }
-            }
-            if (unsub != null) {
-                item(key = "unsub") {
-                    DeckCard(tint = Category.NEWSLETTERS.color(), contentPadding = 12.dp, modifier = Modifier.fillMaxWidth()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Unsubscribe, null, tint = Category.NEWSLETTERS.color())
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("Mailing list", fontWeight = FontWeight.SemiBold)
+                if (otp != null) {
+                    item(key = "otp") {
+                        val tint = Color(0xFF8B5CF6)
+                        DeckCard(tint = tint, modifier = Modifier.fillMaxWidth()) {
+                            CardHeader(Icons.Default.Key, "Sign-in code", tint)
+                            Spacer(Modifier.height(10.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    "Stop getting mail from ${unsub.displayFrom}", style = MaterialTheme.typography.bodySmall,
-                                    color = deck.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    otp,
+                                    Modifier.weight(1f).clickable { com.trimail.sync.CodeClipboard.copy(ctx, otp) },
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    letterSpacing = androidx.compose.ui.unit.TextUnit(4f, androidx.compose.ui.unit.TextUnitType.Sp),
                                 )
+                                PillButton("Copy", { com.trimail.sync.CodeClipboard.copy(ctx, otp) }, icon = Icons.Default.ContentCopy, color = tint, filled = true)
                             }
-                            PillButton("Unsubscribe", { vm.unsubscribe(unsub.key) }, color = Category.NEWSLETTERS.color(), filled = true)
                         }
                     }
                 }
-            }
+                if (tracking.isNotEmpty()) {
+                    item(key = "tracking") {
+                        DeckCard(tint = Category.RECEIPTS.color(), modifier = Modifier.fillMaxWidth()) {
+                            CardHeader(Icons.Default.LocalShipping, "Package tracking", Category.RECEIPTS.color())
+                            Spacer(Modifier.height(10.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                tracking.forEach { t ->
+                                    val label = listOfNotNull(t.status?.takeIf { it != com.trimail.domain.model.PackageStatus.NONE }?.label, t.carrier).joinToString(" · ")
+                                    PillButton(
+                                        "$label · ${t.number.takeLast(8)}",
+                                        { com.trimail.ui.tracker.TrackActivity.open(ctx, t.url, "${t.carrier} · ${t.number.takeLast(8)}") },
+                                        color = Category.RECEIPTS.color(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (bill != null) {
+                    item(key = "bill") {
+                        DeckCard(tint = Category.BILLS.color(), modifier = Modifier.fillMaxWidth()) {
+                            CardHeader(Icons.Default.Payments, "Bill", Category.BILLS.color())
+                            Spacer(Modifier.height(8.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                bill.billAmount?.let { BillFact("Amount", it) }
+                                bill.billDueDate?.let { BillFact("Due", it) }
+                            }
+                        }
+                    }
+                }
+                if (unsub != null) {
+                    item(key = "unsub") {
+                        DeckCard(tint = Category.NEWSLETTERS.color(), contentPadding = 12.dp, modifier = Modifier.fillMaxWidth()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Unsubscribe, null, tint = Category.NEWSLETTERS.color())
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Mailing list", fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "Stop getting mail from ${unsub.displayFrom}", style = MaterialTheme.typography.bodySmall,
+                                        color = deck.textMuted,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            PillButton("Unsubscribe", {
+                                confirmation = ThreadConfirmation(head.key, "Unsubscribe?", "Send an unsubscribe request to ${unsub.displayFrom}, or open their unsubscribe website.", "Continue") { vm.unsubscribe(unsub.key) }
+                            }, color = Category.NEWSLETTERS.color(), filled = true, enabled = actionsEnabled)
+                        }
+                    }
+                }
 
-            items(thread, key = { it.key }) { m ->
-                MessageCard(
-                    m = m,
-                    account = accountMap[m.accountId],
-                    initiallyExpanded = m.key == lastKey || m.key == head.key || !m.isRead,
-                    imageMode = settings.imageMode,
-                    imagesAllowed = m.key in allowed,
-                    attachments = attachments[m.key].orEmpty(),
-                    onShowImages = { vm.allowImages(m.key) },
-                    onAttachment = vm::openAttachment,
-                    onResumeFollowUp = { vm.resumeFollowUp(m.key) },
-                )
+                items(thread, key = { it.key }) { m ->
+                    MessageCard(
+                        m = m,
+                        account = accountMap[m.accountId],
+                        initiallyExpanded = m.key == lastKey || m.key == head.key || !m.isRead,
+                        imageMode = settings.imageMode,
+                        imagesAllowed = m.key in allowed,
+                        attachments = attachments[m.key].orEmpty(),
+                        downloading = downloading,
+                        actionsEnabled = actionsEnabled,
+                        onShowImages = { vm.allowImages(m.key) },
+                        onAttachment = vm::openAttachment,
+                        onResumeFollowUp = { vm.resumeFollowUp(m.key) },
+                    )
+                }
             }
         }
     }
 }
 
+private data class ThreadConfirmation(
+    val expectedKey: String?,
+    val title: String,
+    val description: String,
+    val confirmText: String,
+    val action: () -> Unit,
+)
+
 @Composable
 private fun ThreadActionBar(
     embedded: Boolean,
     pinned: Boolean,
+    enabled: Boolean,
+    busy: Boolean,
     onBack: (() -> Unit)?,
     onArchive: () -> Unit,
     onDelete: () -> Unit,
@@ -492,64 +658,99 @@ private fun ThreadActionBar(
     onBlock: () -> Unit,
     inSpam: Boolean,
     canRestore: Boolean,
+    canBlock: Boolean,
     onRestore: () -> Unit,
     onNotSpam: () -> Unit,
     onPrint: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Row(
-        Modifier
-            .fillMaxWidth()
+    LaunchedEffect(enabled) { if (!enabled) menu = false }
+    BoxWithConstraints(
+        Modifier.fillMaxWidth()
             .then(if (embedded) Modifier else Modifier.background(Deck.colors.background).statusBarsPadding())
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (onBack != null) {
-            DeckIconButton(if (embedded) Icons.Default.Close else Icons.AutoMirrored.Filled.ArrowBack, "Close", onBack)
-        }
-        Spacer(Modifier.weight(1f))
-        DeckIconButton(Icons.Default.Archive, "Archive", onArchive)
-        DeckIconButton(Icons.Default.Delete, "Delete", onDelete)
-        DeckIconButton(Icons.Default.Snooze, "Snooze", onSnooze)
-        DeckIconButton(Icons.Default.MarkEmailUnread, "Mark unread", onUnread)
-        Box {
-            DeckIconButton(Icons.Default.MoreVert, "More", { menu = true })
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(
-                    text = { Text(if (pinned) "Unpin" else "Pin") },
-                    leadingIcon = { Icon(Icons.Default.PushPin, null) },
-                    onClick = { menu = false; onPin() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Move / recategorize") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
-                    onClick = { menu = false; onMove() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Print / save as PDF") },
-                    leadingIcon = { Icon(Icons.Default.Print, null) },
-                    onClick = { menu = false; onPrint() },
-                )
-                if (canRestore) DropdownMenuItem(
-                    text = { Text("Restore to inbox") },
-                    leadingIcon = { Icon(Icons.Default.Inbox, null) },
-                    onClick = { menu = false; onRestore() },
-                )
-                if (inSpam) DropdownMenuItem(
-                    text = { Text("Not spam") },
-                    leadingIcon = { Icon(Icons.Default.Inbox, null) },
-                    onClick = { menu = false; onNotSpam() },
-                ) else DropdownMenuItem(
-                    text = { Text("Report spam") },
-                    leadingIcon = { Icon(Icons.Default.Report, null) },
-                    onClick = { menu = false; onSpam() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Block sender") },
-                    leadingIcon = { Icon(Icons.Default.Block, null) },
-                    onClick = { menu = false; onBlock() },
-                )
+        // Six 48dp targets plus spacing won't fit a compact phone or a split-screen pane.
+        val compact = maxWidth < 360.dp
+        val veryCompact = maxWidth < 250.dp
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (onBack != null) {
+                DeckIconButton(if (embedded) Icons.Default.Close else Icons.AutoMirrored.Filled.ArrowBack, if (embedded) "Close" else "Back", onBack)
+            }
+            if (busy) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+            Spacer(Modifier.weight(1f))
+            if (!veryCompact) {
+                DeckIconButton(Icons.Default.Archive, "Archive", onArchive, enabled = enabled)
+                DeckIconButton(Icons.Default.Delete, "Move to Trash", onDelete, enabled = enabled)
+            }
+            if (!compact) {
+                DeckIconButton(Icons.Default.Snooze, "Snooze", onSnooze, enabled = enabled)
+                DeckIconButton(Icons.Default.MarkEmailUnread, "Mark unread", onUnread, enabled = enabled)
+            }
+            Box {
+                DeckIconButton(Icons.Default.MoreVert, "More", { menu = true }, enabled = enabled)
+                DropdownMenu(expanded = menu && enabled, onDismissRequest = { menu = false }) {
+                    if (veryCompact) {
+                        DropdownMenuItem(
+                            text = { Text("Archive") }, leadingIcon = { Icon(Icons.Default.Archive, null) },
+                            onClick = { menu = false; onArchive() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Trash") }, leadingIcon = { Icon(Icons.Default.Delete, null) },
+                            onClick = { menu = false; onDelete() },
+                        )
+                    }
+                    if (compact) {
+                        DropdownMenuItem(
+                            text = { Text("Snooze") }, leadingIcon = { Icon(Icons.Default.Snooze, null) },
+                            onClick = { menu = false; onSnooze() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Mark unread") }, leadingIcon = { Icon(Icons.Default.MarkEmailUnread, null) },
+                            onClick = { menu = false; onUnread() },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(if (pinned) "Unpin" else "Pin") },
+                        leadingIcon = { Icon(Icons.Default.PushPin, null) },
+                        onClick = { menu = false; onPin() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Move / recategorize") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
+                        onClick = { menu = false; onMove() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Print / save as PDF") },
+                        leadingIcon = { Icon(Icons.Default.Print, null) },
+                        onClick = { menu = false; onPrint() },
+                    )
+                    if (canRestore) DropdownMenuItem(
+                        text = { Text("Restore to inbox") },
+                        leadingIcon = { Icon(Icons.Default.Inbox, null) },
+                        onClick = { menu = false; onRestore() },
+                    )
+                    if (inSpam) DropdownMenuItem(
+                        text = { Text("Not spam") },
+                        leadingIcon = { Icon(Icons.Default.Inbox, null) },
+                        onClick = { menu = false; onNotSpam() },
+                    ) else DropdownMenuItem(
+                        text = { Text("Report spam") },
+                        leadingIcon = { Icon(Icons.Default.Report, null) },
+                        onClick = { menu = false; onSpam() },
+                    )
+                    if (canBlock) DropdownMenuItem(
+                        text = { Text("Block sender") },
+                        leadingIcon = { Icon(Icons.Default.Block, null) },
+                        onClick = { menu = false; onBlock() },
+                    )
+                }
             }
         }
     }
@@ -582,12 +783,15 @@ private fun MessageCard(
     imageMode: ImageMode,
     imagesAllowed: Boolean,
     attachments: List<Attachment>,
+    downloading: Set<Long>,
+    actionsEnabled: Boolean,
     onShowImages: () -> Unit,
     onAttachment: (Attachment) -> Unit,
     onResumeFollowUp: () -> Unit,
 ) {
-    var expanded by remember(m.key) { mutableStateOf(initiallyExpanded) }
+    var expanded by rememberSaveable(m.key) { mutableStateOf(initiallyExpanded) }
     var showMessageMenu by remember(m.key) { mutableStateOf(false) }
+    LaunchedEffect(actionsEnabled) { if (!actionsEnabled) showMessageMenu = false }
     val deck = Deck.colors
     val accent = account?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
     Column(
@@ -600,7 +804,10 @@ private fun MessageCard(
             .padding(start = 16.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
     ) {
         Row(
-            Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            Modifier.fillMaxWidth()
+                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse message" else "Expand message") { expanded = !expanded }
+                .heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -611,19 +818,18 @@ private fun MessageCard(
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(m.displayFrom, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(m.displayFrom, fontWeight = FontWeight.SemiBold, maxLines = if (expanded) 2 else 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    if (expanded) "to ${m.to.joinToString()}" + (if (m.cc.isNotEmpty()) " · cc ${m.cc.joinToString()}" else "")
-                    else m.snippet,
-                    style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
-                    maxLines = if (expanded) 3 else 1, overflow = TextOverflow.Ellipsis,
+                    fullTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = deck.textMuted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                if (!expanded) Text(m.snippet, style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            Spacer(Modifier.width(8.dp))
-            Text(fullTime(m.dateMillis), style = MaterialTheme.typography.labelSmall, color = deck.textMuted)
+            Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = deck.textMuted)
             if (m.followUpDismissed) Box {
-                DeckIconButton(Icons.Default.MoreVert, "Message actions", { showMessageMenu = true })
-                DropdownMenu(expanded = showMessageMenu, onDismissRequest = { showMessageMenu = false }) {
+                DeckIconButton(Icons.Default.MoreVert, "Message actions", { showMessageMenu = true }, enabled = actionsEnabled)
+                DropdownMenu(expanded = showMessageMenu && actionsEnabled, onDismissRequest = { showMessageMenu = false }) {
                     DropdownMenuItem(
                         text = { Text("Resume follow-up") },
                         onClick = { showMessageMenu = false; onResumeFollowUp() },
@@ -633,7 +839,16 @@ private fun MessageCard(
         }
         if (!expanded) return@Column
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
+        SelectionContainer {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("From: ${m.fromEmail}", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                if (m.replyTo != null && m.replyTo != m.fromEmail) Text("Reply-To: ${m.replyTo}", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                if (m.to.isNotEmpty()) Text("To: ${m.to.joinToString()}", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                if (m.cc.isNotEmpty()) Text("Cc: ${m.cc.joinToString()}", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+            }
+        }
+        HorizontalDivider(Modifier.padding(vertical = 10.dp))
         val html = m.bodyHtml
         // Only judge mail other people sent us.
         val suspicious = remember(m) {
@@ -678,14 +893,26 @@ private fun MessageCard(
             }
             HtmlMessageView(html, policy)
         } else {
-            Text(m.bodyText, style = MaterialTheme.typography.bodyMedium)
+            SelectionContainer { Text(m.bodyText, style = MaterialTheme.typography.bodyMedium) }
         }
 
         if (attachments.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                attachments.forEach { a ->
-                    PillButton("${a.filename} · ${formatSize(a.size)}", { onAttachment(a) }, icon = Icons.Default.AttachFile, color = accent)
+            Text("Attachments (${attachments.size})", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+            attachments.forEach { a ->
+                val loading = a.id in downloading
+                Row(
+                    Modifier.fillMaxWidth().clip(Deck.cardShape).clickable(enabled = !loading, role = Role.Button, onClickLabel = "Open attachment") { onAttachment(a) }
+                        .heightIn(min = 48.dp).padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.AttachFile, null, tint = accent)
+                    Column(Modifier.weight(1f)) {
+                        Text(a.filename, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(if (loading) "Downloading…" else formatSize(a.size), style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                    }
+                    if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 }
             }
         }
@@ -702,7 +929,7 @@ fun formatSize(bytes: Long): String = when {
 // ---------------------------------------------------------------- meeting invites
 
 @Composable
-private fun InviteCard(invite: CalendarInvite, rsvp: Boolean, onRsvp: (CalendarInvite.Companion.Rsvp) -> Unit, onAdd: () -> Unit) {
+private fun InviteCard(invite: CalendarInvite, rsvp: Boolean, enabled: Boolean, onRsvp: (CalendarInvite.Companion.Rsvp) -> Unit, onAdd: () -> Unit) {
     val tint = Color(0xFF3B82F6)
     DeckCard(tint = tint, modifier = Modifier.fillMaxWidth()) {
         CardHeader(Icons.Default.Event, if (invite.isCancelled) "Event cancelled" else "Meeting invite", if (invite.isCancelled) Color(0xFFEF4444) else tint)
@@ -716,9 +943,9 @@ private fun InviteCard(invite: CalendarInvite, rsvp: Boolean, onRsvp: (CalendarI
         Spacer(Modifier.height(10.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (rsvp) {
-                PillButton("Accept", { onRsvp(CalendarInvite.Companion.Rsvp.ACCEPT) }, color = Color(0xFF10B981), filled = true)
-                PillButton("Maybe", { onRsvp(CalendarInvite.Companion.Rsvp.TENTATIVE) }, color = Color(0xFFF59E0B))
-                PillButton("Decline", { onRsvp(CalendarInvite.Companion.Rsvp.DECLINE) }, color = Color(0xFFEF4444))
+                PillButton("Accept", { onRsvp(CalendarInvite.Companion.Rsvp.ACCEPT) }, color = Color(0xFF10B981), filled = true, enabled = enabled)
+                PillButton("Maybe", { onRsvp(CalendarInvite.Companion.Rsvp.TENTATIVE) }, color = Color(0xFFF59E0B), enabled = enabled)
+                PillButton("Decline", { onRsvp(CalendarInvite.Companion.Rsvp.DECLINE) }, color = Color(0xFFEF4444), enabled = enabled)
             }
             if (!invite.isCancelled) PillButton("Add to calendar", onAdd, icon = Icons.Default.Event, color = tint)
         }

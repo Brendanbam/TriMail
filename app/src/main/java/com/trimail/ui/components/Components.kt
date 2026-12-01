@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.QuestionAnswer
 import com.trimail.ui.theme.Deck
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.Role
 import com.trimail.domain.classify.EmailSafety
 import com.trimail.domain.classify.ImagePolicy
 import androidx.compose.foundation.clickable
@@ -91,6 +93,7 @@ import com.trimail.domain.util.SnoozeTimes
 import com.trimail.ui.theme.AccountBadge
 import com.trimail.ui.theme.AccountColors
 import com.trimail.ui.theme.color
+import com.trimail.ui.theme.contrastInk
 import java.io.ByteArrayInputStream
 import java.time.Instant
 import java.time.LocalTime
@@ -177,9 +180,9 @@ fun SwipeableMessageRow(
             ) {
                 if (dir != SwipeToDismissBoxValue.Settled) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(action.icon(), null, tint = Color.White)
+                        Icon(action.icon(), null, tint = action.tint().contrastInk())
                         Spacer(Modifier.width(8.dp))
-                        Text(action.title, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        Text(action.title, color = action.tint().contrastInk(), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -212,6 +215,7 @@ fun MessageRow(
         else -> deck.card
     }
     val unread = !m.isRead
+    val isCardSelected = selected
     Column(
         Modifier
             .fillMaxWidth()
@@ -219,7 +223,8 @@ fun MessageRow(
             .background(bg)
             .border(if (checked) 2.dp else 1.dp, if (checked) accent else if (selected) accent.copy(alpha = 0.5f) else deck.border, Deck.cardShape)
             .drawBehind { drawRect(accent, size = Size(if (checked) 8.dp.toPx() else 4.dp.toPx(), size.height)) }
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .semantics { this.selected = checked || isCardSelected }
+            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
             .padding(start = 16.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -250,7 +255,7 @@ fun MessageRow(
             m.subject.ifBlank { "(no subject)" },
             style = MaterialTheme.typography.titleSmall,
             fontWeight = if (unread) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
         if (m.snippet.isNotBlank()) {
             Text(
