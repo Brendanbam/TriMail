@@ -55,12 +55,13 @@ class AutoCleanerTest {
     private val now = 1_800_000_000_000L
 
     private fun msg(category: Category, ageDays: Int, read: Boolean = true, pinned: Boolean = false, tracking: Boolean = false) = EmailMessage(
-        key = "k$ageDays$category", accountId = "a", threadKey = "t", folder = Folder.INBOX, fromName = "", fromEmail = "x@y.com",
-        to = emptyList(), cc = emptyList(), subject = "s", snippet = "", bodyText = "", bodyHtml = null,
+        key = "k$ageDays$category", accountId = "a", threadKey = "t", folder = Folder.INBOX, fromName = "", fromEmail = if (category == Category.RECEIPTS || category == Category.BILLS) "orders@example.com" else "x@y.com",
+        to = emptyList(), cc = emptyList(), subject = if (category == Category.NEWSLETTERS) "Big sale" else "s", snippet = "", bodyText = "", bodyHtml = null,
         dateMillis = now - ageDays * day, isRead = read, isStarred = false, isOutgoing = false, hasAttachments = false,
         category = category, needsReply = false, listUnsubscribe = null, listUnsubscribePost = null, messageIdHeader = null,
         references = null, snoozedUntil = null, pinned = pinned, muted = false, labels = emptyList(),
         tracking = if (tracking) listOf(TrackingInfo("UPS", "1Z", "u")) else emptyList(), billDueDate = null, billAmount = null,
+        bulkMail = category == Category.NEWSLETTERS,
     )
 
     private val s = AutoCleanSettings(enabled = true, promoDays = 7, receiptDays = 7, billDays = 0, onlyRead = true)
@@ -91,7 +92,7 @@ class AutoCleanerTest {
     @Test fun keepsInTransitPackages() = assertFalse(AutoCleaner.shouldClean(msg(Category.RECEIPTS, 10, tracking = true), s, now))
     @Test fun unknownDeliveryNeverCleansEvenAfterMonths() = assertFalse(AutoCleaner.shouldClean(msg(Category.RECEIPTS, 200, tracking = true), s, now))
     @Test fun cleansOldDeliveredPackages() {
-        val delivered = msg(Category.RECEIPTS, 20, tracking = true)
+        val delivered = msg(Category.RECEIPTS, 20, tracking = true).copy(subject = "Your package was delivered")
         assertTrue(AutoCleaner.shouldClean(delivered.copy(tracking = delivered.tracking.map { it.copy(status = PackageStatus.DELIVERED) }), s, now))
     }
     @Test fun newslettersHaveIndependentArchiveOnlyRetention() {
@@ -142,6 +143,28 @@ class AutoCleanerTest {
         val policy = s.copy(extraDays = CleanupCategory.extraDefaults.mapValues { 0 })
             .withDays(CleanupCategory.OTHER, 2, "a")
         assertEquals(2, AutoCleaner.minDays(policy) ?: -1)
+    }
+    @Test fun unclassifiedPrimaryAndAmbiguousBulkDoNotInheritLegacyTrashPolicy() {
+        val unknownBulk = msg(Category.NEWSLETTERS, 100).copy(subject = "Monthly update")
+        val previousPrimary = msg(Category.PRIMARY, 100).copy(fromEmail = "offers@example.com", subject = "Big sale")
+        val upgraded = s.copy(promoAction = CleanAction.TRASH, extraDays = CleanupCategory.extraDefaults.mapValues { 0 })
+        assertFalse(AutoCleaner.shouldClean(unknownBulk, upgraded, now))
+        assertFalse(AutoCleaner.shouldClean(previousPrimary, upgraded, now))
+        assertEquals(CleanupCategory.NEWSLETTER, AutoCleaner.categoryFor(unknownBulk))
+    }
+    @Test fun misclassifiedHumanInvoiceAndSecuritySnippetAreProtected() {
+        val invoice = msg(Category.RECEIPTS, 100).copy(fromEmail = "jane@example.com", subject = "Invoice")
+        val security = msg(Category.PRIMARY, 100).copy(fromEmail = "notifications@example.com", subject = "Account update", snippet = "Your password was changed.")
+        assertFalse(AutoCleaner.shouldClean(invoice, s, now))
+        assertFalse(AutoCleaner.shouldClean(security, s, now))
+        assertEquals(CleanupCategory.SECURITY, AutoCleaner.categoryFor(security))
+    }
+    @Test fun uncertainDeliveryIsProtectedEvenIfExtractorMisreadStatus() {
+        val shipping = msg(Category.RECEIPTS, 100, tracking = true)
+        val tracking = shipping.tracking.map { it.copy(status = PackageStatus.DELIVERED) }
+        assertFalse(AutoCleaner.shouldClean(shipping.copy(subject = "Your package will be delivered today", tracking = tracking), s, now))
+        assertFalse(AutoCleaner.shouldClean(shipping.copy(subject = "Estimated delivery", tracking = emptyList()), s, now))
+        assertFalse(AutoCleaner.shouldClean(shipping.copy(subject = "Your package was delivered", tracking = tracking + tracking.single().copy(number = "2Z")), s, now))
     }
     @Test fun newCategoryDefaultsOffForExistingConfiguredInstallation() {
         val old = s.copy(extraDays = CleanupCategory.extraDefaults.mapValues { 0 })

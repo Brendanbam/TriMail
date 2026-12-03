@@ -300,6 +300,55 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
             }
 
             item {
+                DeckCard(tint = if ((plan?.size ?: 0) > 0) Category.RECEIPTS.color() else null, modifier = Modifier.fillMaxWidth()) {
+                    val headline = when {
+                        !previewCurrent -> "Calculating cleanup estimate…"
+                        preview.error -> "Could not calculate cleanup estimate"
+                        plan == null -> "Calculating cleanup estimate…"
+                        plan.size == 0 -> "No eligible messages right now"
+                        else -> "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}"
+                    }
+                    Text(headline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (previewCurrent && preview.error) "Try refreshing the estimate before cleaning."
+                        else "All connected accounts · Based on downloaded mail and your current settings. Eligibility is checked again before moving messages.",
+                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    if (plan != null && plan.size > 0) {
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            plan.byCategory.forEach { (c, n) -> StatusPill("${c.short} · $n", c.tint()) }
+                        }
+                        val trash = plan.items.count { it.action == CleanAction.TRASH }
+                        Text("${plan.size - trash} to Archive · $trash to Trash", style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 8.dp))
+                    }
+                    if (working || (!previewCurrent || (!preview.error && plan == null))) {
+                        Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(workLabel ?: "Checking eligible messages…", color = deck.textMuted)
+                        }
+                    }
+                    FlowRow(
+                        modifier = Modifier.padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (plan != null && plan.size > 0 && !preview.error) {
+                            PillButton("View eligible emails", { showPreview = true }, enabled = !working)
+                            PillButton(
+                                "Clean now", { confirmPlan = plan }, icon = Icons.Default.CleaningServices,
+                                color = Category.RECEIPTS.color(), filled = true, enabled = !working,
+                            )
+                        }
+                        PillButton("Refresh estimate", vm::refreshPreview, enabled = !working && previewCurrent && (plan != null || preview.error))
+                    }
+                }
+            }
+
+            item {
                 DeckCard(modifier = Modifier.fillMaxWidth()) {
                     Text("What gets tidied", fontWeight = FontWeight.Bold)
                     Text("Choose retention for all accounts, or override a specific mailbox.", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
@@ -353,58 +402,9 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                     }
                     Text(
                         "Personal mail, security alerts, Important, pinned, starred, snoozed, labelled and Needs Reply mail are protected. " +
-                            "Shipping mail requires confirmed delivery for every tracking number. Only promotions may go to Trash; other categories are archive-only.",
+                            "Shipping mail requires clear, confirmed delivery; multiple or uncertain tracking numbers stay protected. Only promotions may go to Trash; other categories are archive-only.",
                         style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 12.dp),
                     )
-                }
-            }
-
-            item {
-                DeckCard(tint = if ((plan?.size ?: 0) > 0) Category.RECEIPTS.color() else null, modifier = Modifier.fillMaxWidth()) {
-                    val headline = when {
-                        !previewCurrent -> "Calculating cleanup estimate…"
-                        preview.error -> "Could not calculate cleanup estimate"
-                        plan == null -> "Calculating cleanup estimate…"
-                        plan.size == 0 -> "No eligible messages right now"
-                        else -> "Ready to tidy ${plan.size} message${if (plan.size == 1) "" else "s"}"
-                    }
-                    Text(headline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        if (previewCurrent && preview.error) "Try refreshing the estimate before cleaning."
-                        else "Based on downloaded mail and your current settings. Eligibility is checked again before moving messages.",
-                        style = MaterialTheme.typography.bodySmall, color = deck.textMuted,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
-                    if (plan != null && plan.size > 0) {
-                        Spacer(Modifier.height(10.dp))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            plan.byCategory.forEach { (c, n) -> StatusPill("${c.short} · $n", c.tint()) }
-                        }
-                        val trash = plan.items.count { it.action == CleanAction.TRASH }
-                        Text("${plan.size - trash} to Archive · $trash to Trash", style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(top = 8.dp))
-                    }
-                    if (working || (!previewCurrent || (!preview.error && plan == null))) {
-                        Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Text(workLabel ?: "Checking eligible messages…", color = deck.textMuted)
-                        }
-                    }
-                    FlowRow(
-                        modifier = Modifier.padding(top = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (plan != null && plan.size > 0 && !preview.error) {
-                            PillButton("View eligible emails", { showPreview = true }, enabled = !working)
-                            PillButton(
-                                "Clean now", { confirmPlan = plan }, icon = Icons.Default.CleaningServices,
-                                color = Category.RECEIPTS.color(), filled = true, enabled = !working,
-                            )
-                        }
-                        PillButton("Refresh estimate", vm::refreshPreview, enabled = !working && previewCurrent && (plan != null || preview.error))
-                    }
                 }
             }
 
@@ -470,7 +470,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
         val accountLabels = accounts.associate { it.id to it.label }
         AlertDialog(
             onDismissRequest = { showPreview = false },
-            title = { Text("Eligible emails (${plan.size})") },
+            title = { Text("Eligible emails across accounts (${plan.size})") },
             text = {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(plan.items, key = { it.key }) { entry ->
@@ -498,7 +498,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("$archive to Archive · $trash to Trash", fontWeight = FontWeight.Bold)
-                    Text("Moves also affect your Gmail and Yahoo mailboxes. Messages that no longer qualify are skipped.")
+                    Text("This cleans across all connected accounts, including in Gmail and Yahoo. Messages that no longer qualify are skipped.")
                     Text("No email is permanently deleted by Auto-Clean. Providers may later empty Trash automatically. Confirmed moves appear in Cleanup history, where you can request a restore.")
                 }
             },

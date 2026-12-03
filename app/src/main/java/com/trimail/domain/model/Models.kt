@@ -130,6 +130,7 @@ data class EmailMessage(
     val replyTo: String? = null,
     val followUpDismissed: Boolean = false,
     val important: Boolean = false,
+    val bulkMail: Boolean = false,
 ) {
     val displayFrom: String get() = fromName.ifBlank { fromEmail }
 }

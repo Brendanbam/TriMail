@@ -46,6 +46,7 @@ fun MessageEntity.toDomain() = EmailMessage(
     replyTo = replyTo,
     followUpDismissed = followUpDismissed,
     important = important,
+    bulkMail = isBulk,
 )
 
 fun AccountEntity.toDomain() = MailAccount(
