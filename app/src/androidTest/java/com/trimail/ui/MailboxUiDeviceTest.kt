@@ -130,7 +130,7 @@ class MailboxUiDeviceTest {
                 waitFor("Search cached mail")
                 activate("Mark as important", exact = true)
                 waitFor("Remove important flag", exact = true)
-                activate("Important")
+                activate("Open Important mailbox", exact = true)
                 // The same message is visible in both the old and destination views.
                 // Wait for the destination's unique header, not the old message node.
                 waitFor("1 important email · Work", exact = true)

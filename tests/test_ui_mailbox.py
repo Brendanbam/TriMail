@@ -41,6 +41,10 @@ class MailboxUiTest(unittest.TestCase):
         self.assertIn("Role.Tab", DECK)
         self.assertIn("overflow = TextOverflow.Ellipsis", DECK)
         self.assertIn("readableOn(", THEME)
+    def test_mailbox_tabs_have_distinct_accessibility_names(self):
+        radar = MAILBOX.split("private fun TriageRadar(", 1)[1].split("@Composable", 1)[0]
+        self.assertIn('contentDescription = "Open ${item.label} mailbox"', radar)
+        self.assertIn("Role.Tab", radar)
     def test_message_card_uses_two_line_subject_and_selection_semantics(self):
         self.assertIn("maxLines = 2, overflow = TextOverflow.Ellipsis", COMPONENTS)
         self.assertIn("semantics { this.selected = checked ||", COMPONENTS)

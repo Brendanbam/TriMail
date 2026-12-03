@@ -116,6 +116,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.input.ImeAction
@@ -613,7 +615,11 @@ private fun TriageRadar(box: Mailbox, counts: Map<Mailbox, Int>, unreadTotal: In
                     .background(if (selected) item.color.copy(alpha = 0.18f) else deck.card)
                     .border(1.dp, if (selected) item.color.copy(alpha = 0.6f) else deck.border, Deck.pillShape)
                     .heightIn(min = 48.dp)
-                    .semantics { this.selected = selected }
+                    .semantics {
+                        this.selected = selected
+                        contentDescription = "Open ${item.label} mailbox"
+                        stateDescription = if (item.box == Mailbox.INBOX) "$count unread" else "$count messages"
+                    }
                     .clickable(role = Role.Tab) { onSelect(item.box) }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
