@@ -45,15 +45,22 @@ class MailboxUiDeviceTest {
     }
 
     private fun activate(label: String, long: Boolean = false, exact: Boolean = false) {
-        var node: AccessibilityNodeInfo? = waitFor(label, exact)
-        while (node != null) {
-            if (if (long) node.isLongClickable else node.isClickable) {
-                assertTrue(node.performAction(if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK))
-                return
+        val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        val deadline = SystemClock.uptimeMillis() + 15_000
+        do {
+            var node = findNode(automation.rootInActiveWindow, label, exact)
+            while (node != null) {
+                if (node.isEnabled && (if (long) node.isLongClickable else node.isClickable)) {
+                    // A view transition can detach a node after it is discovered. Only retry
+                    // when Accessibility reports that the action was NOT performed.
+                    if (node.performAction(action)) return
+                    break
+                }
+                node = node.parent
             }
-            node = node.parent
-        }
-        error("Element is not actionable: $label")
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < deadline)
+        error("Element did not accept an accessibility action: $label")
     }
 
     private fun screenshot(name: String) {
@@ -124,6 +131,10 @@ class MailboxUiDeviceTest {
                 activate("Mark as important", exact = true)
                 waitFor("Remove important flag", exact = true)
                 activate("Important")
+                // The same message is visible in both the old and destination views.
+                // Wait for the destination's unique header, not the old message node.
+                waitFor("1 important email · Work", exact = true)
+                automation.waitForIdle(250, 5_000)
                 waitFor("Work layout sample")
                 assertTrue(findNode(automation.rootInActiveWindow, "Personal layout sample") == null)
                 activate("Remove important flag", exact = true)
