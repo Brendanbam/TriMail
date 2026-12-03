@@ -166,6 +166,13 @@ class AutoCleanerTest {
         assertFalse(AutoCleaner.shouldClean(shipping.copy(subject = "Estimated delivery", tracking = emptyList()), s, now))
         assertFalse(AutoCleaner.shouldClean(shipping.copy(subject = "Your package was delivered", tracking = tracking + tracking.single().copy(number = "2Z")), s, now))
     }
+    @Test fun noTrackingShipmentNoticesStayOutOfReceiptCleanup() {
+        for (subject in listOf("Expected delivery tomorrow", "Order shipped", "Your parcel is on the way", "Arriving tomorrow", "Ready to ship")) {
+            val notice = msg(Category.RECEIPTS, 100).copy(subject = subject)
+            assertEquals(subject, CleanupCategory.SHIPPING, AutoCleaner.categoryFor(notice))
+            assertFalse(subject, AutoCleaner.shouldClean(notice, s, now))
+        }
+    }
     @Test fun newCategoryDefaultsOffForExistingConfiguredInstallation() {
         val old = s.copy(extraDays = CleanupCategory.extraDefaults.mapValues { 0 })
         val code = msg(Category.PRIMARY, 10).copy(fromEmail = "no-reply@example.com", subject = "Verification code: 735821")
