@@ -5,6 +5,8 @@ import com.trimail.domain.classify.EmailSafety
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.Category
 import com.trimail.domain.model.CleanAction
+import com.trimail.domain.model.CleanupCategory
+import com.trimail.domain.model.PackageStatus
 import com.trimail.domain.model.EmailMessage
 import com.trimail.domain.model.Folder
 import com.trimail.domain.model.TrackingInfo
@@ -87,5 +89,64 @@ class AutoCleanerTest {
     @Test fun keepsUnreadWhenOnlyRead() = assertFalse(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 10, read = false), s, now))
     @Test fun keepsBillsWhenNever() = assertFalse(AutoCleaner.shouldClean(msg(Category.BILLS, 400), s, now))
     @Test fun keepsInTransitPackages() = assertFalse(AutoCleaner.shouldClean(msg(Category.RECEIPTS, 10, tracking = true), s, now))
-    @Test fun cleansOldDeliveredPackages() = assertTrue(AutoCleaner.shouldClean(msg(Category.RECEIPTS, 20, tracking = true), s, now))
+    @Test fun unknownDeliveryNeverCleansEvenAfterMonths() = assertFalse(AutoCleaner.shouldClean(msg(Category.RECEIPTS, 200, tracking = true), s, now))
+    @Test fun cleansOldDeliveredPackages() {
+        val delivered = msg(Category.RECEIPTS, 20, tracking = true)
+        assertTrue(AutoCleaner.shouldClean(delivered.copy(tracking = delivered.tracking.map { it.copy(status = PackageStatus.DELIVERED) }), s, now))
+    }
+    @Test fun newslettersHaveIndependentArchiveOnlyRetention() {
+        val newsletter = msg(Category.NEWSLETTERS, 10).copy(subject = "Weekly newsletter")
+        assertFalse(AutoCleaner.shouldClean(newsletter, s, now))
+        val enabled = s.withDays(CleanupCategory.NEWSLETTER, 3)
+        assertTrue(AutoCleaner.shouldClean(newsletter, enabled, now))
+        assertEquals(CleanAction.ARCHIVE, AutoCleaner.plan(listOf(newsletter), enabled.copy(promoAction = CleanAction.TRASH), now).items.single().action)
+    }
+    @Test fun verificationCodesAndSocialMailCanCleanSeparateFromPromos() {
+        val code = msg(Category.PRIMARY, 2).copy(fromEmail = "no-reply@example.com", subject = "Your verification code: 735821")
+        val social = msg(Category.PRIMARY, 20).copy(fromEmail = "notifications@example.com", subject = "Alice liked your post")
+        assertEquals(CleanupCategory.VERIFICATION, AutoCleaner.categoryFor(code))
+        assertEquals(CleanupCategory.SOCIAL, AutoCleaner.categoryFor(social))
+        assertTrue(AutoCleaner.shouldClean(code, s, now))
+        assertTrue(AutoCleaner.shouldClean(social, s, now))
+    }
+    @Test fun securityAndPersonalAlwaysProtectedEvenWhenOtherEnabled() {
+        val security = msg(Category.NEWSLETTERS, 100).copy(subject = "Security alert: new sign-in")
+        val personal = msg(Category.PRIMARY, 100).copy(subject = "Family dinner")
+        val policy = s.withDays(CleanupCategory.OTHER, 1)
+        assertFalse(AutoCleaner.shouldClean(security, policy, now))
+        assertFalse(AutoCleaner.shouldClean(personal, policy, now))
+    }
+    @Test fun otherRequiresExplicitOptInAndAccountOverrideIsIsolated() {
+        val other = msg(Category.PRIMARY, 100).copy(fromEmail = "no-reply@example.com")
+        assertFalse(AutoCleaner.shouldClean(other, s, now))
+        val override = s.withDays(CleanupCategory.OTHER, 5, "a")
+        assertTrue(AutoCleaner.shouldClean(other, override, now))
+        assertFalse(AutoCleaner.shouldClean(other.copy(accountId = "b"), override, now))
+        assertFalse(AutoCleaner.shouldClean(other.copy(important = true), override, now))
+        assertFalse(AutoCleaner.shouldExecute(other, override.withDays(CleanupCategory.OTHER, 0, "a"), now, CleanAction.ARCHIVE, automatic = true))
+    }
+    @Test fun accountOverrideCanDisableAndInheritDefaultAndPreviewMatchesAction() {
+        val promo = msg(Category.NEWSLETTERS, 12).copy(subject = "Big sale", fromName = "Shop")
+        val policy = s.withDays(CleanupCategory.PROMOTION, 0, "a")
+        assertFalse(AutoCleaner.shouldClean(promo, policy, now))
+        assertTrue(AutoCleaner.shouldClean(promo.copy(accountId = "b"), policy, now))
+        val inherited = policy.withDays(CleanupCategory.PROMOTION, null, "a")
+        val item = AutoCleaner.plan(listOf(promo), inherited, now).items.single()
+        assertEquals("Big sale", item.subject)
+        assertEquals("Shop", item.sender)
+        assertEquals("a", item.accountId)
+        assertEquals(CleanupCategory.PROMOTION, item.category)
+        assertEquals(CleanAction.ARCHIVE, item.action)
+    }
+    @Test fun accountRetentionCanMakeCandidateWindowShorterThanGlobalPolicy() {
+        val policy = s.copy(extraDays = CleanupCategory.extraDefaults.mapValues { 0 })
+            .withDays(CleanupCategory.OTHER, 2, "a")
+        assertEquals(2, AutoCleaner.minDays(policy) ?: -1)
+    }
+    @Test fun newCategoryDefaultsOffForExistingConfiguredInstallation() {
+        val old = s.copy(extraDays = CleanupCategory.extraDefaults.mapValues { 0 })
+        val code = msg(Category.PRIMARY, 10).copy(fromEmail = "no-reply@example.com", subject = "Verification code: 735821")
+        assertFalse(AutoCleaner.shouldClean(code, old, now))
+        assertTrue(AutoCleaner.shouldClean(msg(Category.NEWSLETTERS, 10), old, now))
+    }
 }

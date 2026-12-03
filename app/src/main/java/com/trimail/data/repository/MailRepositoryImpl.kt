@@ -807,8 +807,19 @@ class MailRepositoryImpl @Inject constructor(
     override suspend fun planAutoClean(settings: AutoCleanSettings): CleanPlan {
         val minDays = AutoCleaner.minDays(settings) ?: return CleanPlan(emptyList())
         val now = System.currentTimeMillis()
-        val candidates = messages.cleanCandidates(now - minDays * dayMs).map { it.toDomain() }
-        return AutoCleaner.plan(candidates, settings, now)
+        // Scan light rows in bounded pages, so protected Primary mail cannot crowd out eligible updates.
+        return withContext(Dispatchers.Default) {
+            val eligible = mutableListOf<com.trimail.domain.model.CleanItem>()
+            var afterId = 0L
+            while (eligible.size < 2000) {
+                val page = messages.cleanCandidates(now - minDays * dayMs, afterId)
+                if (page.isEmpty()) break
+                eligible += AutoCleaner.plan(page.map { it.toDomain() }, settings, now).items
+                afterId = page.last().id
+                if (page.size < 500) break
+            }
+            CleanPlan(eligible.take(2000))
+        }
     }
 
     override suspend fun executeAutoClean(plan: CleanPlan): Int = stateLock.mutex.withLock {
@@ -824,8 +835,9 @@ class MailRepositoryImpl @Inject constructor(
                 if (account.needsReauth || account.lastError != null) return@mapNotNull null
                 val m = messages.getByKeys(listOf(item.key)).firstOrNull() ?: return@mapNotNull null
                 if (m.accountId != account.id || m.folder != Folder.INBOX.name) return@mapNotNull null
-                if (!plan.manualSenderArchive && !AutoCleaner.shouldExecute(m.toDomain(), policy, now,
-                    item.action, plan.automatic)) return@mapNotNull null
+                if (!plan.manualSenderArchive && (AutoCleaner.categoryFor(m.toDomain()) != item.category ||
+                        !AutoCleaner.shouldExecute(m.toDomain(), policy, now,
+                            item.action, plan.automatic))) return@mapNotNull null
                 recordIntent(account, m, if (item.action == CleanAction.TRASH) A_TRASH else A_ARCHIVE,
                     if (plan.manualSenderArchive) "SENDER" else if (plan.automatic) "AUTO" else "MANUAL")
             }
@@ -861,7 +873,7 @@ class MailRepositoryImpl @Inject constructor(
         if (!existing) rules.upsert(SenderRule(match = RuleMatch.SENDER, pattern = email, action = RuleAction.ARCHIVE).toEntity())
         val inbox = messages.inboxFromSender(email)
         return executeAutoClean(CleanPlan(inbox.map {
-            com.trimail.domain.model.CleanItem(it.msgKey, it.accountId, Category.valueOf(it.category), CleanAction.ARCHIVE)
+            com.trimail.domain.model.CleanItem(it.msgKey, it.accountId, AutoCleaner.categoryFor(it.toDomain()), CleanAction.ARCHIVE)
         }, manualSenderArchive = true))
     }
 

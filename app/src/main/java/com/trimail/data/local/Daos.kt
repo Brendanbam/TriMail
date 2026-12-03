@@ -279,13 +279,14 @@ abstract class MessageDao {
     @Query(
         """
         SELECT $LIGHT_COLUMNS FROM messages
-        WHERE folder = 'INBOX' AND isOutgoing = 0 AND category != 'PRIMARY'
+        WHERE folder = 'INBOX' AND isOutgoing = 0
           AND snoozedUntil IS NULL AND pinned = 0 AND isStarred = 0 AND important = 0
-          AND dateMillis < :olderThan
-        ORDER BY dateMillis ASC LIMIT 2000
+          AND dateMillis < :olderThan AND id > :afterId
+          AND needsReply = 0 AND labels = ''
+        ORDER BY id ASC LIMIT 500
         """
     )
-    abstract suspend fun cleanCandidates(olderThan: Long): List<MessageEntity>
+    abstract suspend fun cleanCandidates(olderThan: Long, afterId: Long = 0): List<MessageEntity>
 
     @Query("SELECT $LIGHT_COLUMNS FROM messages WHERE msgKey IN (:keys)")
     abstract suspend fun getByKeys(keys: List<String>): List<MessageEntity>

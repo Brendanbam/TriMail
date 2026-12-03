@@ -194,7 +194,28 @@ data class AppSettings(
 
 enum class CleanAction(val title: String) { ARCHIVE("Archive"), TRASH("Move to Trash") }
 
-/** Auto-Clean policy. A day value of 0 means "never clean this bucket". */
+/** Cleanup-only categories: independent of the broad inbox buckets. */
+enum class CleanupCategory(val title: String, val short: String) {
+    PROMOTION("Promotions & offers", "Promos"),
+    NEWSLETTER("Newsletters", "Newsletters"),
+    SOCIAL("Social media notifications", "Social"),
+    RECEIPT("Receipts & orders", "Receipts"),
+    SHIPPING("Delivered shipping updates", "Shipping"),
+    ACCOUNT("Account notifications", "Account"),
+    VERIFICATION("Verification codes", "Codes"),
+    BILL("Bills & subscriptions", "Bills"),
+    PERSONAL("Personal & work", "Personal"),
+    SECURITY("Security alerts", "Security"),
+    OTHER("Other / uncategorized", "Other");
+
+    val isProtected: Boolean get() = this == PERSONAL || this == SECURITY
+
+    companion object {
+        val extraDefaults = mapOf(NEWSLETTER to 14, SOCIAL to 14, SHIPPING to 1, ACCOUNT to 30, VERIFICATION to 1, OTHER to 0)
+    }
+}
+
+/** Auto-Clean policy. Zero means never; account rules override the default for that category. */
 data class AutoCleanSettings(
     val enabled: Boolean = false,
     val promoDays: Int = 7,
@@ -202,15 +223,48 @@ data class AutoCleanSettings(
     val billDays: Int = 0,
     val onlyRead: Boolean = true,
     val promoAction: CleanAction = CleanAction.ARCHIVE,
-)
+    val extraDays: Map<CleanupCategory, Int> = CleanupCategory.extraDefaults,
+    val accountDays: Map<String, Map<CleanupCategory, Int>> = emptyMap(),
+) {
+    fun days(category: CleanupCategory, accountId: String? = null): Int {
+        if (category.isProtected) return 0
+        val global = when (category) {
+            CleanupCategory.PROMOTION -> promoDays
+            CleanupCategory.RECEIPT -> receiptDays
+            CleanupCategory.BILL -> billDays
+            else -> extraDays[category] ?: 0
+        }
+        return (accountId?.let { accountDays[it]?.get(category) } ?: global).coerceIn(0, 3650)
+    }
+
+    fun withDays(category: CleanupCategory, days: Int?, accountId: String? = null): AutoCleanSettings {
+        if (category.isProtected) return this
+        val value = days?.coerceIn(0, 3650)
+        if (accountId != null) {
+            val rules = accountDays[accountId].orEmpty().toMutableMap()
+            if (value == null) rules.remove(category) else rules[category] = value
+            return copy(accountDays = if (rules.isEmpty()) accountDays - accountId else accountDays + (accountId to rules))
+        }
+        if (value == null) return this
+        return when (category) {
+            CleanupCategory.PROMOTION -> copy(promoDays = value)
+            CleanupCategory.RECEIPT -> copy(receiptDays = value)
+            CleanupCategory.BILL -> copy(billDays = value)
+            else -> copy(extraDays = extraDays + (category to value))
+        }
+    }
+}
 
 data class CleanHistoryItem(val key: String, val subject: String, val action: CleanAction, val cleanedAt: Long, val canRestore: Boolean)
 
-data class CleanItem(val key: String, val accountId: String, val category: Category, val action: CleanAction)
+data class CleanItem(
+    val key: String, val accountId: String, val category: CleanupCategory, val action: CleanAction,
+    val subject: String = "", val sender: String = "",
+)
 
 data class CleanPlan(val items: List<CleanItem>, val manualSenderArchive: Boolean = false, val automatic: Boolean = false) {
     val size: Int get() = items.size
-    val byCategory: Map<Category, Int> get() = items.groupingBy { it.category }.eachCount()
+    val byCategory: Map<CleanupCategory, Int> get() = items.groupingBy { it.category }.eachCount()
 }
 
 /** A bulk sender and how often you actually open their mail. */

@@ -160,7 +160,7 @@ fun SettingsScreen(onBack: () -> Unit, onNavigate: (String) -> Unit, vm: Setting
 
             Section("Organize")
             SettingsGroup {
-                SettingsLink("Auto-Clean", if (s.autoClean.enabled) "On · promos after ${s.autoClean.promoDays}d, receipts after ${s.autoClean.receiptDays}d" else "Off") { onNavigate("clean") }
+                SettingsLink("Auto-Clean", if (s.autoClean.enabled) "On · category and account rules" else "Off · configure cleanup rules") { onNavigate("clean") }
                 HorizontalDivider(color = Deck.colors.border, modifier = Modifier.padding(horizontal = 12.dp))
                 SettingsLink("Sender & domain rules") { onNavigate("rules") }
                 HorizontalDivider(color = Deck.colors.border, modifier = Modifier.padding(horizontal = 12.dp))

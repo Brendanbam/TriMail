@@ -20,6 +20,10 @@ import javax.crypto.spec.GCMParameterSpec
 import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.CleanAction
+import com.trimail.domain.model.CleanupCategory
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import com.trimail.domain.model.ImageMode
 import com.trimail.domain.model.NotifyMode
 import com.trimail.domain.model.SwipeAction
@@ -57,9 +61,18 @@ class SettingsRepositoryImpl @Inject constructor(
         val acRead = booleanPreferencesKey("ac_only_read")
         val acAction = stringPreferencesKey("ac_promo_action")
         val acLast = longPreferencesKey("ac_last_run")
+        val acExtra = stringPreferencesKey("ac_expanded_days")
+        val acAccounts = stringPreferencesKey("ac_account_days")
     }
 
     private val defaults = AppSettings()
+
+    private fun decodeDays(raw: Map<String, Int>): Map<CleanupCategory, Int> =
+        raw.mapNotNull { (name, days) ->
+            runCatching { CleanupCategory.valueOf(name) }.getOrNull()?.let { it to days.coerceIn(0, 3650) }
+        }.toMap()
+    private fun encodeDays(rules: Map<CleanupCategory, Int>) = rules.mapKeys { it.key.name }
+
 
     override val settings: Flow<AppSettings> = store.data.map { p ->
         AppSettings(
@@ -80,6 +93,16 @@ class SettingsRepositoryImpl @Inject constructor(
                 billDays = p[K.acBill] ?: 0,
                 onlyRead = p[K.acRead] ?: true,
                 promoAction = p[K.acAction]?.let { runCatching { CleanAction.valueOf(it) }.getOrNull() } ?: CleanAction.ARCHIVE,
+                // Never silently enroll existing Auto-Clean users into new categories.
+                extraDays = p[K.acExtra]?.let { stored ->
+                    runCatching { decodeDays(Json.decodeFromString<Map<String, Int>>(stored)) }.getOrNull()
+                } ?: if (p[K.acOn] != null || p[K.acPromo] != null)
+                    CleanupCategory.extraDefaults.mapValues { 0 } else CleanupCategory.extraDefaults,
+                accountDays = p[K.acAccounts]?.let { stored ->
+                    runCatching {
+                        Json.decodeFromString<Map<String, Map<String, Int>>>(stored).mapValues { decodeDays(it.value) }
+                    }.getOrNull()
+                }.orEmpty(),
             ),
             lastAutoClean = p[K.acLast] ?: 0L,
         )
@@ -102,6 +125,8 @@ class SettingsRepositoryImpl @Inject constructor(
             it[K.acBill] = settings.billDays
             it[K.acRead] = settings.onlyRead
             it[K.acAction] = settings.promoAction.name
+            it[K.acExtra] = Json.encodeToString(encodeDays(settings.extraDays))
+            it[K.acAccounts] = Json.encodeToString(settings.accountDays.mapValues { encodeDays(it.value) })
         }
         Unit
     }

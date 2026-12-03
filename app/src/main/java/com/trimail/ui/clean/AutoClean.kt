@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -45,6 +47,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +65,8 @@ import com.trimail.domain.model.AppSettings
 import com.trimail.domain.model.AutoCleanSettings
 import com.trimail.domain.model.Category
 import com.trimail.domain.model.CleanAction
+import com.trimail.domain.model.CleanupCategory
+import com.trimail.domain.repository.AccountRepository
 import com.trimail.domain.model.CleanPlan
 import com.trimail.domain.model.SenderStat
 import com.trimail.domain.model.UnsubscribeOutcome
@@ -94,19 +100,27 @@ data class CleanupRows<T>(val items: List<T> = emptyList(), val loading: Boolean
 
 private data class SenderConfirmation(val sender: SenderStat, val archive: Boolean)
 
-private fun startsAutoTrash(previous: AutoCleanSettings, next: AutoCleanSettings) =
-    next.enabled && next.promoAction == CleanAction.TRASH && next.promoDays > 0 &&
-        (!previous.enabled || previous.promoAction != CleanAction.TRASH || previous.promoDays <= 0)
+private fun startsAutoTrash(previous: AutoCleanSettings, next: AutoCleanSettings): Boolean {
+    if (!next.enabled || next.promoAction != CleanAction.TRASH) return false
+    return (listOf<String?>(null) + previous.accountDays.keys + next.accountDays.keys).any { accountId ->
+        val before = previous.days(CleanupCategory.PROMOTION, accountId)
+        val after = next.days(CleanupCategory.PROMOTION, accountId)
+        after > 0 && (!previous.enabled || previous.promoAction != CleanAction.TRASH ||
+            before == 0 || after < before || (previous.onlyRead && !next.onlyRead))
+    }
+}
 
 @HiltViewModel
 class AutoCleanViewModel @Inject constructor(
     private val repo: MailRepository,
     private val settingsRepo: SettingsRepository,
     private val coordinator: SyncCoordinator,
+    accountsRepo: AccountRepository,
 ) : ViewModel() {
 
     val settings = settingsRepo.settings.map<AppSettings, AppSettings?> { it }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val accounts = accountsRepo.observeAccounts().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val reload = MutableStateFlow(0)
     private val settingsLock = Mutex()
     val preview = combine(
@@ -216,6 +230,10 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
         return
     }
     val s = all.autoClean
+    val accounts by vm.accounts.collectAsState()
+    var selectedAccount by rememberSaveable { mutableStateOf<String?>(null) }
+    val accountId = selectedAccount?.takeIf { selected -> accounts.any { it.id == selected } }
+    var showPreview by rememberSaveable { mutableStateOf(false) }
     val preview by vm.preview.collectAsState()
     val senders by vm.senders.collectAsState()
     val history by vm.history.collectAsState()
@@ -284,11 +302,36 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
             item {
                 DeckCard(modifier = Modifier.fillMaxWidth()) {
                     Text("What gets tidied", fontWeight = FontWeight.Bold)
-                    DaysChoice(Category.NEWSLETTERS, "Newsletters & promos older than", listOf(3, 7, 14, 30), s.promoDays, allowNever = true, enabled = !working) { d -> changePolicy { it.copy(promoDays = d) } }
-                    DaysChoice(Category.RECEIPTS, "Receipts & orders older than", listOf(14, 30, 60, 90), s.receiptDays, allowNever = true, enabled = !working) { d -> changePolicy { it.copy(receiptDays = d) } }
-                    DaysChoice(Category.BILLS, "Bills & subscriptions older than", listOf(60, 90, 180), s.billDays, allowNever = true, enabled = !working) { d -> changePolicy { it.copy(billDays = d) } }
+                    Text("Choose retention for all accounts, or override a specific mailbox.", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                    FlowRow(modifier = Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PillButton("All accounts", { selectedAccount = null }, filled = accountId == null,
+                            modifier = Modifier.semantics { selected = accountId == null }, enabled = !working)
+                        accounts.forEach { a ->
+                            PillButton(a.label, { selectedAccount = a.id }, filled = accountId == a.id,
+                                modifier = Modifier.semantics { selected = accountId == a.id }, enabled = !working)
+                        }
+                    }
+                    if (accountId != null) Text("Editing ${accounts.firstOrNull { it.id == accountId }?.email.orEmpty()}. Use default to inherit the all-account setting.",
+                        modifier = Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                    else Text("New categories start disabled for existing Auto-Clean setups. Enable the ones you want.",
+                        modifier = Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                    CleanupCategory.entries.forEach { c ->
+                        key(c, accountId) {
+                            if (c.isProtected) {
+                                Column(Modifier.padding(top = 12.dp)) {
+                                    Text(c.title, fontWeight = FontWeight.SemiBold)
+                                    Text("Always protected · Never cleaned", style = MaterialTheme.typography.bodySmall, color = deck.textMuted)
+                                }
+                            } else {
+                                val override = accountId?.let { s.accountDays[it]?.get(c) }
+                                DaysChoice(c, s.days(c, accountId), accountId != null, override == null, !working) { days ->
+                                    changePolicy { it.withDays(c, days, accountId) }
+                                }
+                            }
+                        }
+                    }
 
-                    Text("Promos go to", style = MaterialTheme.typography.bodyMedium, color = deck.textMuted, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+                    Text("Promotions go to (all accounts)", style = MaterialTheme.typography.bodyMedium, color = deck.textMuted, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         CleanAction.entries.forEach { a ->
                             PillButton(
@@ -309,8 +352,8 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                         )
                     }
                     Text(
-                        "Scheduled or manual policy cleaning protects Primary mail and mail that is marked Important, pinned, starred, snoozed, labelled, or needs your reply. " +
-                            "Receipts with a tracking number are kept for at least 14 days. Receipts and bills are only ever archived.",
+                        "Personal mail, security alerts, Important, pinned, starred, snoozed, labelled and Needs Reply mail are protected. " +
+                            "Shipping mail requires confirmed delivery for every tracking number. Only promotions may go to Trash; other categories are archive-only.",
                         style = MaterialTheme.typography.bodySmall, color = deck.textMuted, modifier = Modifier.padding(top = 12.dp),
                     )
                 }
@@ -335,7 +378,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                     if (plan != null && plan.size > 0) {
                         Spacer(Modifier.height(10.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            plan.byCategory.forEach { (c, n) -> StatusPill("${c.short} · $n", c.color()) }
+                            plan.byCategory.forEach { (c, n) -> StatusPill("${c.short} · $n", c.tint()) }
                         }
                         val trash = plan.items.count { it.action == CleanAction.TRASH }
                         Text("${plan.size - trash} to Archive · $trash to Trash", style = MaterialTheme.typography.bodyMedium,
@@ -354,6 +397,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         if (plan != null && plan.size > 0 && !preview.error) {
+                            PillButton("View eligible emails", { showPreview = true }, enabled = !working)
                             PillButton(
                                 "Clean now", { confirmPlan = plan }, icon = Icons.Default.CleaningServices,
                                 color = Category.RECEIPTS.color(), filled = true, enabled = !working,
@@ -422,6 +466,29 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
         }
     }
 
+    if (showPreview && plan != null) {
+        val accountLabels = accounts.associate { it.id to it.label }
+        AlertDialog(
+            onDismissRequest = { showPreview = false },
+            title = { Text("Eligible emails (${plan.size})") },
+            text = {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(plan.items, key = { it.key }) { entry ->
+                        Column {
+                            Text(entry.subject.ifBlank { "(no subject)" }, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(entry.sender, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${accountLabels[entry.accountId] ?: "Mailbox"} · ${entry.category.short} · ${entry.action.title}",
+                                style = MaterialTheme.typography.labelSmall, color = Deck.colors.textMuted)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPreview = false }) { Text("Close") }
+            },
+        )
+    }
+
     confirmPlan?.let { confirmed ->
         val trash = confirmed.items.count { it.action == CleanAction.TRASH }
         val archive = confirmed.size - trash
@@ -473,7 +540,7 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
             onDismissRequest = { confirmPolicy = null },
             title = { Text("Enable automatic moves to Trash?") },
             text = {
-                Text("Eligible newsletters and promos will be moved to Trash during daily cleanup, including in Gmail and Yahoo. Other categories are only archived. Providers may later empty Trash. You can change this policy at any time.",
+                Text("Eligible promotions will be moved to Trash during daily cleanup, including in Gmail and Yahoo. Other categories are only archived. Providers may later empty Trash. You can change this policy at any time.",
                     modifier = Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
@@ -486,22 +553,59 @@ fun AutoCleanScreen(onBack: () -> Unit, vm: AutoCleanViewModel = hiltViewModel()
     }
 }
 
+private fun CleanupCategory.tint(): Color = when (this) {
+    CleanupCategory.PROMOTION, CleanupCategory.NEWSLETTER -> Category.NEWSLETTERS.color()
+    CleanupCategory.SHIPPING, CleanupCategory.RECEIPT -> Category.RECEIPTS.color()
+    CleanupCategory.BILL -> Category.BILLS.color()
+    else -> Category.PRIMARY.color()
+}
+
 @Composable
-private fun DaysChoice(category: Category, title: String, options: List<Int>, selected: Int, allowNever: Boolean, enabled: Boolean, onPick: (Int) -> Unit) {
+private fun DaysChoice(category: CleanupCategory, days: Int, perAccount: Boolean, inherited: Boolean, enabled: Boolean, onPick: (Int?) -> Unit) {
+    val options = when (category) {
+        CleanupCategory.VERIFICATION -> listOf(1, 3, 7, 14)
+        CleanupCategory.SHIPPING -> listOf(1, 3, 7, 14)
+        CleanupCategory.PROMOTION, CleanupCategory.NEWSLETTER, CleanupCategory.SOCIAL -> listOf(3, 7, 14, 30)
+        CleanupCategory.BILL -> listOf(60, 90, 180, 365)
+        else -> listOf(14, 30, 60, 90)
+    }
+    var custom by rememberSaveable { mutableStateOf(false) }
+    var input by rememberSaveable { mutableStateOf("") }
     Column(Modifier.padding(top = 12.dp)) {
-        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        Text(category.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        val current = if (days == 0) "Never" else "$days days"
+        val detail = if (category == CleanupCategory.SHIPPING) "Only confirmed deliveries, based on message age" else "Older than selected age"
+        Text("$detail · $current${if (perAccount && inherited) " (default)" else ""}", style = MaterialTheme.typography.bodySmall, color = Deck.colors.textMuted)
         Spacer(Modifier.height(6.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            options.forEach { d ->
-                val picked = selected == d
-                PillButton("$d days", { onPick(d) }, modifier = Modifier.semantics { this.selected = picked },
-                    color = category.color(), filled = picked, enabled = enabled)
+            if (perAccount) {
+                PillButton("Use default", { onPick(null) }, modifier = Modifier.semantics { selected = inherited },
+                    color = category.tint(), filled = inherited, enabled = enabled)
             }
-            if (allowNever) {
-                val picked = selected == 0
-                PillButton("Never", { onPick(0) }, modifier = Modifier.semantics { this.selected = picked },
-                    color = category.color(), filled = picked, enabled = enabled)
+            (options + 0).forEach { d ->
+                val picked = days == d && (!perAccount || !inherited)
+                PillButton(if (d == 0) "Never" else "$d days", { onPick(d) },
+                    modifier = Modifier.semantics { selected = picked }, color = category.tint(), filled = picked, enabled = enabled)
             }
+            val customSelected = days > 0 && days !in options && (!perAccount || !inherited)
+            PillButton(if (customSelected) "Custom · $days days" else "Custom", { input = days.takeIf { it > 0 }?.toString().orEmpty(); custom = true },
+                modifier = Modifier.semantics { selected = customSelected }, color = category.tint(), filled = customSelected, enabled = enabled)
         }
+    }
+    if (custom) {
+        val value = input.toIntOrNull()
+        val valid = value != null && value in 1..3650
+        AlertDialog(
+            onDismissRequest = { custom = false },
+            title = { Text("Custom retention") },
+            text = {
+                OutlinedTextField(value = input, onValueChange = { input = it.filter(Char::isDigit).take(4) },
+                    label = { Text("Days (1–3650)") }, singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
+                    isError = input.isNotEmpty() && !valid)
+            },
+            confirmButton = { TextButton(enabled = enabled && valid, onClick = { custom = false; onPick(value) }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { custom = false }) { Text("Cancel") } },
+        )
     }
 }

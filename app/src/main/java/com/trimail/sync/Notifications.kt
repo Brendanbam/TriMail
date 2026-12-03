@@ -178,7 +178,7 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         post(("reauth" + account.id).hashCode(), n)
     }
 
-    fun notifyCleaned(count: Int, byCategory: Map<com.trimail.domain.model.Category, Int>) {
+    fun notifyCleaned(count: Int, byCategory: Map<com.trimail.domain.model.CleanupCategory, Int>) {
         if (!canPost()) return
         val detail = byCategory.entries.sortedByDescending { it.value }
             .joinToString(" · ") { "${it.value} ${it.key.short.lowercase()}" }

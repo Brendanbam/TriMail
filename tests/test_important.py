@@ -48,6 +48,8 @@ class ImportantTest(unittest.TestCase):
     def query(self, name, **params):
         self.assertIn(name, QUERIES, f"Missing DAO operation {name}")
         sql = re.sub(r'\$(LIGHT_COLUMNS(?:_Q)?)', lambda m: LIGHT[m[1]], QUERIES[name])
+        if name == "cleanCandidates":
+            params.setdefault("afterId", 0)
         cursor = self.db.execute(sql, params)
         return [dict(zip([d[0] for d in cursor.description], row)) for row in cursor] if cursor.description else []
 
@@ -64,6 +66,10 @@ class ImportantTest(unittest.TestCase):
         self.assertEqual(list(self.query("countImportant")[0].values()), [2])
         self.query("setImportant", key="k1", important=0)
         self.assertEqual([r["msgKey"] for r in self.query("observeImportant", accountId=None)], ["k2"])
+
+    def test_primary_automated_mail_is_available_for_expanded_cleanup(self):
+        self.db.execute("UPDATE messages SET category='PRIMARY', fromEmail='no-reply@example.com' WHERE msgKey='k1'")
+        self.assertEqual([r["msgKey"] for r in self.query("cleanCandidates", olderThan=999)], ["k1", "k5"])
 
     def test_marked_message_retains_flag_in_search_and_is_excluded_from_clean_candidates(self):
         self.query("setImportant", key="k1", important=1)
