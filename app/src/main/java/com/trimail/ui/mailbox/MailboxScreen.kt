@@ -352,7 +352,7 @@ fun MailboxScreen(
                             messages, env,
                             header = "${messages.size} important email${if (messages.size == 1) "" else "s"} · ${accountLabel ?: "All accounts"}",
                             emptyTitle = "No important email",
-                            description = "Tap the flag on any email to save it here. Archived emails are included. TriMail flags are stored on this device.",
+                            description = "Saved on this device, including archived emails. To move flags to another phone, go to Settings → Important flags.",
                         )
                         smartFolder -> MessageList(
                             messages, env,
@@ -990,7 +990,7 @@ private fun DeckMessage(m: EmailMessage, env: RowEnv) {
         onClick = { if (env.selection.isNotEmpty()) env.vm.toggleSelect(m.key) else env.onOpen(m.key) },
         checked = m.key in env.selection,
         onLongClick = { env.vm.toggleSelect(m.key) },
-        onImportant = if (env.selection.isEmpty()) ({ env.vm.setImportant(m.key, !m.important) }) else null,
+        onImportant = if (env.selection.isEmpty() && env.box != Mailbox.IMPORTANT) ({ env.vm.setImportant(m.key, !m.important) }) else null,
         waiting = env.box == Mailbox.WAITING_ON,
         trailing = { if (env.selection.isEmpty()) Trailing(env, m) },
     )
@@ -1001,6 +1001,9 @@ private fun Trailing(env: RowEnv, m: EmailMessage) {
     val vm = env.vm
     val accent = env.accounts[m.accountId]?.let { AccountColors.of(it.colorIndex) } ?: MaterialTheme.colorScheme.primary
     when (env.box) {
+        Mailbox.IMPORTANT -> Row(Modifier.padding(top = 10.dp)) {
+            PillButton("Remove important flag", { vm.setImportant(m.key, false) }, color = Deck.colors.textMuted)
+        }
         Mailbox.NEEDS_REPLY -> FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 10.dp)) {
             PillButton("Reply", { env.onCompose("REPLY", m.key, null, null) }, color = accent, filled = true)
             PillButton("No reply needed", { vm.dismissFollowUp(m.key) }, color = Deck.colors.textMuted)

@@ -6,14 +6,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # needed to publish GitHub Releases for Obtainium
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  android-device-tests:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/device-tests.yml
+
   build:
+    if: github.ref == 'refs/heads/main'
+    needs: android-device-tests
+    permissions:
+      contents: write   # needed to publish GitHub Releases for Obtainium
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -9,6 +9,10 @@ import androidx.room.Update
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
+data class ImportantLookupRow(val msgKey: String, val remoteId: String, val messageIdHeader: String?, val dateMillis: Long)
+
+data class ImportantBackupRow(val accountId: String, val remoteId: String, val messageIdHeader: String?, val dateMillis: Long)
+
 data class RemoteMessageKey(val msgKey: String, val remoteId: String)
 data class KeyTracking(val msgKey: String, val tracking: String?)
 data class RecipientRow(val toList: String, val ccList: String)
@@ -436,6 +440,18 @@ abstract class MessageDao {
 
     @Query("UPDATE messages SET pinned = :pinned WHERE msgKey = :key")
     abstract suspend fun setPinned(key: String, pinned: Boolean)
+
+    @Query("SELECT accountId, remoteId, messageIdHeader, dateMillis FROM messages WHERE important = 1 LIMIT :limit")
+    abstract suspend fun importantBackupRows(limit: Int): List<ImportantBackupRow>
+
+    @Query("SELECT msgKey, remoteId, messageIdHeader, dateMillis FROM messages WHERE accountId = :accountId AND remoteId IN (:remoteIds)")
+    abstract suspend fun backupGmailMatches(accountId: String, remoteIds: List<String>): List<ImportantLookupRow>
+
+    @Query("SELECT msgKey, remoteId, messageIdHeader, dateMillis FROM messages WHERE accountId = :accountId AND TRIM(messageIdHeader) IN (:headers)")
+    abstract suspend fun backupYahooMatches(accountId: String, headers: List<String>): List<ImportantLookupRow>
+
+    @Query("UPDATE messages SET important = 1 WHERE msgKey IN (:keys) AND important = 0")
+    abstract suspend fun restoreImportant(keys: List<String>): Int
 
     @Query("UPDATE messages SET important = :important WHERE msgKey = :key")
     abstract suspend fun setImportant(key: String, important: Boolean): Int
