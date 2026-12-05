@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.content.ContentValues
 import android.provider.MediaStore
 import android.os.Environment
+import android.net.Uri
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -16,6 +18,14 @@ import com.trimail.MainActivity
 import com.trimail.data.local.AccountEntity
 import com.trimail.data.local.MessageEntity
 import com.trimail.data.local.TriMailDatabase
+import com.trimail.data.prefs.SettingsRepositoryImpl
+import com.trimail.data.repository.ImportantBackup
+import com.trimail.data.repository.MailStateLock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import java.io.File
+import org.junit.Assert.assertEquals
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -89,6 +99,62 @@ class MailboxUiDeviceTest {
         needsReply = false, isBulk = false, listUnsubscribe = null, listUnsubscribePost = null,
         messageIdHeader = null, inReplyTo = null, referencesHeader = null, notified = true,
     )
+
+    @Test fun encryptedRestoreIsAccountScopedAndProtectsMailFromCleanup() = runBlocking {
+        val ctx = instrumentation.targetContext
+        val isolated = Room.inMemoryDatabaseBuilder(ctx, TriMailDatabase::class.java).build()
+        val dataDir = kotlin.io.path.createTempDirectory(ctx.cacheDir.toPath(), "important-backup").toFile()
+        val scope = CoroutineScope(Dispatchers.IO)
+        val lock = MailStateLock()
+        val settings = SettingsRepositoryImpl(PreferenceDataStoreFactory.create(scope = scope) {
+            File(dataDir, "test.preferences_pb")
+        }, lock)
+        val backup = ImportantBackup(ctx, isolated, lock, settings)
+        val file = Uri.fromFile(File(dataDir, "export.triimportant"))
+        val pass = "a reusable test password".toCharArray()
+        val wrongPass = "a different test password".toCharArray()
+        try {
+            val accounts = isolated.accountDao()
+            val messages = isolated.messageDao()
+            val senderA = AccountEntity("original", "GMAIL", "work@example.invalid", "", "", 0, 0)
+            val senderB = senderA.copy(id = "other", email = "personal@example.invalid")
+            val synced = sample(senderA.id, "Mark this promotion").copy(
+                remoteId = "ab12345678", dateMillis = 1, category = "PROMOS", important = true,
+            )
+            accounts.upsert(senderA)
+            messages.insert(synced)
+            assertEquals(ImportantBackup.Exported(1, 0), backup.export(file, pass))
+
+            // Simulate a fresh device: account UUID and local row key differ.
+            messages.deleteAccount(senderA.id)
+            accounts.delete(senderA.id)
+            accounts.upsert(senderA.copy(id = "new-device"))
+            accounts.upsert(senderB)
+            messages.insert(synced.copy(msgKey = "found", accountId = "new-device", important = false))
+            messages.insert(synced.copy(msgKey = "unrelated", accountId = "other", important = false))
+            assertTrue(messages.cleanCandidates(10).any { it.msgKey == "found" })
+            assertTrue(runCatching { backup.restore(file, wrongPass) }.isFailure)
+            assertEquals(false, messages.getByKey("found")?.important)
+
+            settings.setAutoClean(settings.current().autoClean.copy(enabled = true))
+            assertTrue(runCatching { backup.restore(file, pass) }.exceptionOrNull() is ImportantBackup.CleanupEnabled)
+            assertEquals(false, messages.getByKey("found")?.important)
+            settings.setAutoClean(settings.current().autoClean.copy(enabled = false))
+
+            assertEquals(ImportantBackup.Restored(1, 0, 0), backup.restore(file, pass))
+            assertEquals(true, messages.getByKey("found")?.important)
+            assertEquals(false, messages.getByKey("unrelated")?.important)
+            assertTrue(messages.cleanCandidates(10).none { it.msgKey == "found" })
+            assertEquals(ImportantBackup.Restored(0, 1, 0), backup.restore(file, pass))
+        } finally {
+            pass.fill('\u0000')
+            wrongPass.fill('\u0000')
+            scope.cancel()
+            isolated.close()
+            dataDir.deleteRecursively()
+        }
+        Unit
+    }
 
     @Test fun inboxControlsAndAccountScopedSelectionAreReachable() {
         val ctx = instrumentation.targetContext
